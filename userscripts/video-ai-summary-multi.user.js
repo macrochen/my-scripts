@@ -583,15 +583,22 @@
         try { GM_setValue(GEM_TASKS_KEY, tasks); } catch (e) { /* ignore */ }
     }
 
-    // 按 URL 标记认领，一次性消费；连开多个 Gem 标签页也不会串
-    function claimGemTask(token) {
+    // 只读任务：拿到就留着，等确认发出去再删。
+    // 这样 Gemini 页面中途刷新/重定向，脚本重新跑一次还能接着做，不会白丢一次点击。
+    function peekGemTask(token) {
         let tasks = null;
         try { tasks = GM_getValue(GEM_TASKS_KEY, {}); } catch (e) { return null; }
         tasks = cleanGemTasks(tasks, Date.now());
-        const hit = tasks[token] || null;
-        if (hit) delete tasks[token];
         try { GM_setValue(GEM_TASKS_KEY, tasks); } catch (e) { /* ignore */ }
-        return hit;
+        return tasks[token] || null;
+    }
+
+    function confirmGemTaskDone(token) {
+        let tasks = null;
+        try { tasks = GM_getValue(GEM_TASKS_KEY, {}); } catch (e) { return; }
+        tasks = cleanGemTasks(tasks, Date.now());
+        if (tasks[token]) delete tasks[token];
+        try { GM_setValue(GEM_TASKS_KEY, tasks); } catch (e) { /* ignore */ }
     }
 
     // YouTube 统一入口：播放页按钮和列表卡片按钮都走这里，videoUrl 由调用方显式传入
@@ -1940,48 +1947,67 @@
     //  Skill 的调用方式是「@ 唤起 → 选中技能 → 附上视频链接」，
     //  所以不能一次性 insertText 了事：必须真的敲出 @，等技能列表弹出来，
     //  再点中同名条目生成技能 chip，最后才把链接发出去。
+    //  注意：任务「只读不删」，确认发出去之后才消费，这样页面中途刷新还能重跑一次。
     // ================================================================
     function runGeminiGem() {
         if (gemTaskRunning) return;
 
         // 手动打开 Gemini（没有本脚本认领标记）时什么都不做，不打扰正常使用
-        if (!GEM_TASK_TOKEN) return;
+        if (!GEM_TASK_TOKEN) {
+            console.info('[视频AI] 本页没有认领标记，跳过（手动打开 Gemini 属正常）');
+            return;
+        }
 
-        const task = claimGemTask(GEM_TASK_TOKEN);
-        if (!task) return;
+        const task = peekGemTask(GEM_TASK_TOKEN);
+        if (!task) {
+            console.warn('[视频AI] 没找到对应任务（可能已发送过或已过期）:', GEM_TASK_TOKEN);
+            return;
+        }
 
         gemTaskRunning = true;
         console.info('[视频AI] Gemini Skill 启动:', task.videoUrl || GEM_TASK_TOKEN);
 
-        waitForProviderInput(GEM_PROVIDER, 25000).then(input => {
-            if (!input) {
-                showGeminiFallbackToast();
-                console.warn('[视频AI] 未找到 Gemini 输入框，链接已复制到剪贴板');
-                return;
+        runGeminiSkillTask(task).then(ok => {
+            if (ok) {
+                confirmGemTaskDone(GEM_TASK_TOKEN);
+                console.info('[视频AI] 已发送，任务标记已消费');
             }
-
-            // 等输入框所在组件挂载稳定再填，避免和 Gemini 自己的自动聚焦打架
-            setTimeout(() => {
-                runGeminiSkillTask(task).catch(err => {
-                    console.warn('[视频AI] Skill 注入失败:', err);
-                    showGeminiFallbackToast();
-                });
-            }, 1200);
+        }).catch(err => {
+            console.warn('[视频AI] Skill 注入失败:', err);
+            showGeminiFallbackToast();
         });
     }
 
-    // 主流程：@ → 逐字敲技能名 → 点选技能 → 换行 → 视频链接 → 发送
+    // 主流程：等输入框稳定 → @ → 逐字敲技能名 → 点选技能 → 换行 → 链接 → 发送
     async function runGeminiSkillTask(task) {
-        const input = findProviderInput(GEM_PROVIDER);
-        if (!input) throw new Error('输入框已消失');
-
         const videoUrl = task.videoUrl || String(task.prompt || '').split('\n').pop() || '';
 
+        const input = await waitForGeminiComposer(20000);
+        if (!input) {
+            console.warn('[视频AI] 没找到 Gemini 输入框');
+            showGeminiFallbackToast();
+            return false;
+        }
+        console.info('[视频AI] 输入框已就绪');
+
         placeCaretAtEnd(input);
+        await sleep(400);
 
         // 1. 敲一个 @，触发技能列表
         typeEditableChar(input, '@');
-        await sleep(600);
+        await sleep(700);
+
+        // 有的富文本编辑器不吃 execCommand，写不进去就退化成 paste
+        if (!composerText(input).includes('@')) {
+            console.warn('[视频AI] execCommand 写入无效，改试 paste');
+            pasteIntoComposer(input, '@');
+            await sleep(600);
+        }
+        if (!composerText(input).includes('@')) {
+            console.warn('[视频AI] 输入框完全拒绝写入');
+            showGeminiFallbackToast('输入框拒绝脚本写入：内容已复制，请按 ⌘V 粘贴后从 @ 列表选「' + GEM_SKILL_NAME + '」');
+            return false;
+        }
 
         // 2. 逐字符输入技能名：一次性粘贴有时不会让列表过滤，
         //    边敲边比对，命中就停（列表是异步刷新的，所以每步都看一下）
@@ -2001,8 +2027,9 @@
         if (!option) {
             console.warn('[视频AI] 未等到技能列表，已停止自动发送');
             showGeminiFallbackToast('没等到技能列表：内容已填好，请手动在 @ 列表选中「' + GEM_SKILL_NAME + '」后再发送');
-            return;
+            return false;
         }
+        console.info('[视频AI] 已找到技能条目，准备点选');
 
         await selectSkillMentionOption(input, option);
         placeCaretAtEnd(input);
@@ -2012,10 +2039,132 @@
         insertEditableLineBreak(input);
         await sleep(120);
         insertEditableText(input, videoUrl);
+        await sleep(200);
 
-        // 6. 等发送按钮可用再点
-        await sleep(400);
-        submitGeminiPrompt(input);
+        // 链接没写进去（部分编辑器会丢第二次输入）就补一次 paste
+        if (videoUrl && !composerText(input).includes(videoUrl.slice(-12))) {
+            console.warn('[视频AI] 链接没写进去，改试 paste');
+            pasteIntoComposer(input, videoUrl);
+            await sleep(300);
+        }
+
+        // 6. 点发送，再确认输入框被清空
+        const clicked = await clickGeminiSend(input);
+        if (!clicked) {
+            showGeminiFallbackToast('没找到发送按钮：内容已填好，请手动回车发送');
+            return false;
+        }
+
+        await sleep(1500);
+        if (composerText(input).trim()) {
+            console.warn('[视频AI] 发送后输入框仍有内容，可能没发出去');
+            showGeminiFallbackToast('消息似乎没发出去，输入框里还有内容，请手动回车');
+            return false;
+        }
+        return true;
+    }
+
+    // 输入框可能是空的、也可能在页面加载过程中被整体替换，
+    // 所以要求「连续两次拿到同一个元素」才算稳定。
+    async function waitForGeminiComposer(timeout) {
+        const startedAt = Date.now();
+        let last = null;
+        while (Date.now() - startedAt < timeout) {
+            const current = findGeminiComposer();
+            if (current) {
+                if (current === last) return current;
+                last = current;
+            }
+            await sleep(500);
+        }
+        return findGeminiComposer();
+    }
+
+    // 页面上可能有多个可编辑区（首页输入框、侧栏搜索等），按「像不像聊天输入框」打分取最高的
+    function findGeminiComposer() {
+        const nodes = [];
+        ['div[contenteditable="true"]', '[contenteditable="true"]', 'textarea'].forEach(selector => {
+            try {
+                document.querySelectorAll(selector).forEach(node => {
+                    if (nodes.indexOf(node) === -1) nodes.push(node);
+                });
+            } catch (e) { /* ignore */ }
+        });
+
+        let best = null;
+        let bestScore = -1;
+
+        nodes.forEach(node => {
+            if (!isElementVisible(node)) return;
+
+            let score = 0;
+            const label = (
+                (node.getAttribute('aria-label') || '') + ' ' +
+                (node.getAttribute('placeholder') || '')
+            ).toLowerCase();
+
+            if ((node.getAttribute('role') || '') === 'textbox') score += 3;
+            if (/prompt|message|ask|输入|提问|gemini/.test(label)) score += 3;
+            if (node === document.activeElement) score += 2;
+
+            try {
+                const rect = node.getBoundingClientRect();
+                if (rect.width >= 240) score += 2;
+                // 聊天输入框基本都在页面下半部分
+                if (rect.top > (window.innerHeight || 800) * 0.35) score += 2;
+            } catch (e) { /* ignore */ }
+
+            if (score > bestScore) { best = node; bestScore = score; }
+        });
+
+        return best;
+    }
+
+    function composerText(editor) {
+        if (!editor) return '';
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') return editor.value || '';
+        return editor.innerText || editor.textContent || '';
+    }
+
+    function pasteIntoComposer(editor, text) {
+        try {
+            const dataTransfer = new DataTransfer();
+            dataTransfer.setData('text/plain', text);
+            editor.dispatchEvent(new ClipboardEvent('paste', {
+                bubbles: true,
+                cancelable: true,
+                clipboardData: dataTransfer
+            }));
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // 点发送：等按钮可用（发出去之后按钮会变成 stop，所以拿到就点），兜底回车
+    function clickGeminiSend(input) {
+        return new Promise(resolve => {
+            let attempts = 0;
+            const timer = setInterval(() => {
+                attempts++;
+
+                const sendBtn = findProviderSendButton(GEM_PROVIDER);
+                if (sendBtn) {
+                    clearInterval(timer);
+                    sendBtn.click();
+                    console.info('[视频AI] 已点击发送');
+                    resolve(true);
+                    return;
+                }
+
+                if (attempts >= 16) {
+                    clearInterval(timer);
+                    pressEnter(input);
+                    console.info('[视频AI] 未找到发送按钮，尝试回车');
+                    resolve(true);
+                }
+            }, 250);
+        });
     }
 
     // 技能 @ 列表的候选容器定义已上移到分支派发之前（见 SKILL_MENTION_SELECTORS）
@@ -2222,27 +2371,7 @@
         }
     }
 
-    // 只负责点击发送，不碰输入框内容（内容已经按技能格式铺好了）
-    function submitGeminiPrompt(input) {
-        let attempts = 0;
-        const timer = setInterval(() => {
-            attempts++;
-
-            const sendBtn = findProviderSendButton(GEM_PROVIDER);
-            if (sendBtn) {
-                clearInterval(timer);
-                sendBtn.click();
-                console.info('[视频AI] 已点击发送');
-                return;
-            }
-
-            if (attempts >= 20) {
-                clearInterval(timer);
-                pressEnter(input);
-                console.info('[视频AI] 未找到发送按钮，尝试回车');
-            }
-        }, 250);
-    }
+    // 发送逻辑见 clickGeminiSend()（在 Gemini Skill 区块里，带「发完确认」）
 
     // 注入失败时给一条可见提示：内容已在剪贴板 / 输入框，手动补一下即可
     function showGeminiFallbackToast(message) {
