@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.1
+// @version      1.9.2
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
@@ -82,14 +82,14 @@
             id: 'ai-mode',
             name: 'Google AI 模式',
             // 完整提示词直接进 q，打开即按提示词运行
-            buildUrl: (prompt) => buildGoogleAiModeUrl(prompt)
+            buildUrl: ({ prompt }) => buildGoogleAiModeUrl(prompt)
         },
         {
             id: 'ai-studio',
             name: 'Google AI Studio',
             // 官方 ?prompt= 只预填输入框，用户手动点 Run。
             // 用 encodeURIComponent 保证空格是 %20 而不是 +，避免页面解析出加号
-            buildUrl: (prompt) =>
+            buildUrl: ({ prompt }) =>
                 'https://aistudio.google.com/u/0/prompts/new_chat?pli=1&prompt=' + encodeURIComponent(prompt)
         },
         {
@@ -97,7 +97,8 @@
             name: 'Gemini Skill',
             // Skill 自带指令：只发「@技能名 + 视频链接」（不拼 LINK_SUMMARY_PROMPT）
             buildPrompt: (videoUrl) => buildSkillPrompt(videoUrl),
-            buildUrl: (videoUrl) => buildGemUrl(videoUrl)
+            // 认领标记必须是视频链接里的 ID，所以这里要的是 videoUrl，不是拼好的提示词
+            buildUrl: ({ videoUrl }) => buildGemUrl(videoUrl)
         }
     ];
 
@@ -546,12 +547,31 @@
         try { return new URL(url).searchParams.get('v') || ''; } catch (e) { return ''; }
     }
 
-    // URL 上只带这个短标记，长内容一律走 GM 字典
-    function gemTaskToken(videoUrl) {
-        return getYouTubeVideoId(videoUrl) || videoUrl;
+    // 从任意文本里捞出一条 YouTube 视频链接（提示词里混着 @技能名 也能捞出来）
+    function extractYouTubeUrl(text) {
+        const match = /https?:\/\/(?:www\.)?youtube\.com\/watch\?[^\s'"]+/.exec(String(text || ''));
+        return match ? match[0] : '';
     }
 
-    function buildGemUrl(videoUrl) {
+    // 取不到 videoId 时退化成短哈希，别把整段提示词塞进地址栏
+    function shortHash(text) {
+        let hash = 0;
+        for (let i = 0; i < text.length; i++) {
+            hash = (hash * 31 + text.charCodeAt(i)) | 0;
+        }
+        return Math.abs(hash).toString(36);
+    }
+
+    // URL 上只带这个短标记，长内容一律走 GM 字典
+    function gemTaskToken(videoUrl) {
+        const id = getYouTubeVideoId(videoUrl);
+        if (id) return id;
+        return 'h' + shortHash(String(videoUrl || ''));
+    }
+
+    // 传视频链接、或传整段提示词都能正确取出标记
+    function buildGemUrl(input) {
+        const videoUrl = extractYouTubeUrl(input) || String(input || '');
         return GEM_BASE_URL + '?' + GEM_TASK_PARAM + '=' + encodeURIComponent(gemTaskToken(videoUrl));
     }
 
@@ -622,10 +642,12 @@
             if (typeof GM_setClipboard === 'function') GM_setClipboard(payload, 'text');
         } catch (e) { /* ignore */ }
 
-        const url = target.buildUrl(payload);
+        // 提示词和视频链接分开传：Gemini Skill 的认领标记取自 videoUrl，
+        // 其余目标用 prompt（之前只传 payload，导致 Skill 的 URL 里塞进了整段提示词）
+        const url = target.buildUrl({ prompt: payload, videoUrl });
         await sleep(120);
         openSummaryTab(url);
-        console.info('[视频AI] 已打开 ' + target.name + ':', videoUrl);
+        console.info('[视频AI] 已打开 ' + target.name + ':', url);
     }
 
     // ================================================================
