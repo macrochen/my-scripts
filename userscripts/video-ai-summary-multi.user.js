@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.8.0
+// @version      1.9.0
 // @author       Ace & Macro
-// @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Gem 之间切换。
+// @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
 // @match        *://*.bilibili.com/bangumi/play/*
 // @match        https://www.youtube.com/*
@@ -62,12 +62,15 @@
         'VIDEO_AI_SUMMARY_GOOGLE_QUERY'   // 旧版短查询替换
     ];
 
-    // Gemini Gem 任务队列：{ [videoId]: { prompt, videoUrl, timestamp } }
-    // Gem 内置提示词，所以 prompt 就是干净的 YouTube 链接。
+    // Gemini Skill 任务队列：{ [videoId]: { prompt, videoUrl, timestamp } }
+    // Skill 自带指令，所以 prompt 只有「@技能名 + 视频链接」两行。
     // 任务走 GM 字典，URL 上只留一个短视频 ID 做认领标记，避免把长内容塞进地址栏。
     const GEM_TASKS_KEY = 'VIDEO_AI_SUMMARY_GEM_TASKS';
     const GEM_TASK_PARAM = 'vai_gem';
-    const GEM_BASE_URL = 'https://gemini.google.com/u/0/gem/df372934aec1';
+    // 普通对话页即可，Skill 用 @ 唤起，不再需要 /gem/xxxx 这种专属地址
+    const GEM_BASE_URL = 'https://gemini.google.com/app';
+    // 必须和 Gemini 技能库里显示的名字完全一致，否则 @ 列表选不中
+    const GEM_SKILL_NAME = '油管视频总结专家';
 
     const PROVIDER_KEY = 'VIDEO_AI_SUMMARY_PROVIDER';
 
@@ -91,9 +94,9 @@
         },
         {
             id: 'gem',
-            name: 'Gemini Gem',
-            // Gem 自带提示词，只把视频链接送过去（不拼 LINK_SUMMARY_PROMPT）
-            linkOnly: true,
+            name: 'Gemini Skill',
+            // Skill 自带指令：只发「@技能名 + 视频链接」（不拼 LINK_SUMMARY_PROMPT）
+            buildPrompt: (videoUrl) => buildSkillPrompt(videoUrl),
             buildUrl: (videoUrl) => buildGemUrl(videoUrl)
         }
     ];
@@ -328,7 +331,7 @@
     // 复用「等输入框 → 填充 → 找发送按钮/回车」这套通用逻辑，
     // 只把 Gemini 自己的选择器换掉。
     const GEM_PROVIDER = {
-        name: 'Gemini Gem',
+        name: 'Gemini Skill',
         inputSelectors: [
             'div[contenteditable="true"][role="textbox"]',
             'textarea[aria-label]',
@@ -342,6 +345,21 @@
             'button[aria-label*="发送"]'
         ]
     };
+
+    // 技能 @ 列表的候选容器：不同版本用了 listbox / menu / autocomplete 几套写法。
+    // 必须放在分支派发之前——脚本在 Gemini/YouTube 分支都会 return，
+    // return 之后的 const 不会初始化，运行期再引用就是 TDZ 报错。
+    const SKILL_MENTION_SELECTORS = [
+        '[role="listbox"] [role="option"]',
+        '[role="menu"] [role="menuitem"]',
+        'mat-option',
+        '[data-test-id*="mention"] [role="option"]',
+        '[data-test-id*="mention"] li',
+        '[class*="mention"] [role="option"]',
+        '[class*="mention"] li',
+        '[class*="autocomplete"] li',
+        '[class*="suggestion"] li'
+    ];
 
     // ================================================================
     //  AI 模型页面分支
@@ -369,7 +387,7 @@
     }
 
     // ================================================================
-    //  Gemini Gem 分支（只处理带本脚本认领标记的 Gem 页）
+    //  Gemini Skill 分支（只处理带本脚本认领标记的 Gemini 页）
     //  gemini.google.com 也匹配 google.com 后缀，所以必须放在 AI 模式分支之前
     // ================================================================
     if (IS_GEMINI_HOST) {
@@ -537,6 +555,11 @@
         return GEM_BASE_URL + '?' + GEM_TASK_PARAM + '=' + encodeURIComponent(gemTaskToken(videoUrl));
     }
 
+    // Gemini 技能调用格式：@技能名 + 换行 + 视频链接（和手动输入的姿势保持一致）
+    function buildSkillPrompt(videoUrl) {
+        return '@' + GEM_SKILL_NAME + '\n' + videoUrl;
+    }
+
     function cleanGemTasks(tasks, now) {
         if (!tasks || typeof tasks !== 'object' || Array.isArray(tasks)) return {};
         Object.keys(tasks).forEach(key => {
@@ -576,18 +599,18 @@
         if (!videoUrl) throw new Error('没有拿到视频链接');
 
         const target = getSelectedYTTarget();
-        // Gem 内置了提示词，只把链接送过去；其余目标仍用完整提示词
-        const payload = target.linkOnly
-            ? videoUrl
+        // Gemini Skill 自带指令，只送「@技能名 + 链接」；其余目标仍用完整提示词
+        const payload = typeof target.buildPrompt === 'function'
+            ? target.buildPrompt(videoUrl)
             : LINK_SUMMARY_PROMPT.replace(/{{URL}}/g, videoUrl);
 
         // AI 模式：完整提示词已随 q 送达，这里只存一份兜底任务（Google 页截断时修补用）
         // AI Studio：纯 URL 预填，不需要任务字典
-        // Gemini Gem：Gemini 不认 URL 参数，由页面脚本从 GM 字典认领
+        // Gemini Skill：Gemini 不认 URL 参数，由页面脚本从 GM 字典认领
         if (target.id === 'ai-mode') queueGoogleTask(videoUrl, payload);
         if (target.id === 'gem') queueGemTask(videoUrl, payload);
 
-        // 三个目标都留一份剪贴板兜底；Gem 注入失效时手动粘贴即可
+        // 三个目标都留一份剪贴板兜底；Skill 唤起失效时手动粘贴即可
         try {
             if (typeof GM_setClipboard === 'function') GM_setClipboard(payload, 'text');
         } catch (e) { /* ignore */ }
@@ -1718,10 +1741,10 @@
         }
         if (id === 'gem') {
             return {
-                label: '✨ Gem 总结',
-                hint: '用 Gemini Gem 总结：只发送视频链接，由 Gem 内置提示词接管',
-                loading: '⏳ 发送到 Gem...',
-                done: '✅ 已发送到 Gem'
+                label: '✨ Skill 总结',
+                hint: '调用 Gemini 技能「' + GEM_SKILL_NAME + '」：@ 唤起技能后附上视频链接',
+                loading: '⏳ 唤起 Skill...',
+                done: '✅ 已发送到 Skill'
             };
         }
         return {
@@ -1913,19 +1936,22 @@
     }
 
     // ================================================================
-    //  Gemini Gem（消费者版 Gemini 原生不认 ?prompt=，只能由脚本注入）
+    //  Gemini Skill（消费者版 Gemini 原生不认 ?prompt=，只能由脚本注入）
+    //  Skill 的调用方式是「@ 唤起 → 选中技能 → 附上视频链接」，
+    //  所以不能一次性 insertText 了事：必须真的敲出 @，等技能列表弹出来，
+    //  再点中同名条目生成技能 chip，最后才把链接发出去。
     // ================================================================
     function runGeminiGem() {
         if (gemTaskRunning) return;
 
-        // 手动打开 Gem（没有本脚本认领标记）时什么都不做，不打扰正常使用
+        // 手动打开 Gemini（没有本脚本认领标记）时什么都不做，不打扰正常使用
         if (!GEM_TASK_TOKEN) return;
 
         const task = claimGemTask(GEM_TASK_TOKEN);
         if (!task) return;
 
         gemTaskRunning = true;
-        console.info('[视频AI] Gemini Gem 启动:', task.videoUrl || GEM_TASK_TOKEN);
+        console.info('[视频AI] Gemini Skill 启动:', task.videoUrl || GEM_TASK_TOKEN);
 
         waitForProviderInput(GEM_PROVIDER, 25000).then(input => {
             if (!input) {
@@ -1936,16 +1962,294 @@
 
             // 等输入框所在组件挂载稳定再填，避免和 Gemini 自己的自动聚焦打架
             setTimeout(() => {
-                fillAndSendProvider(GEM_PROVIDER, input, task.prompt);
+                runGeminiSkillTask(task).catch(err => {
+                    console.warn('[视频AI] Skill 注入失败:', err);
+                    showGeminiFallbackToast();
+                });
             }, 1200);
         });
     }
 
-    // 注入失败时给一条可见提示：链接已在剪贴板，手动粘贴即可
-    function showGeminiFallbackToast() {
+    // 主流程：@ → 逐字敲技能名 → 点选技能 → 换行 → 视频链接 → 发送
+    async function runGeminiSkillTask(task) {
+        const input = findProviderInput(GEM_PROVIDER);
+        if (!input) throw new Error('输入框已消失');
+
+        const videoUrl = task.videoUrl || String(task.prompt || '').split('\n').pop() || '';
+
+        placeCaretAtEnd(input);
+
+        // 1. 敲一个 @，触发技能列表
+        typeEditableChar(input, '@');
+        await sleep(600);
+
+        // 2. 逐字符输入技能名：一次性粘贴有时不会让列表过滤，
+        //    边敲边比对，命中就停（列表是异步刷新的，所以每步都看一下）
+        let option = null;
+        for (const char of Array.from(GEM_SKILL_NAME)) {
+            typeEditableChar(input, char);
+            await sleep(120);
+            option = findSkillMentionOption(GEM_SKILL_NAME);
+            if (option) break;
+        }
+
+        // 3. 还没命中就再等一会儿，覆盖网络/列表延迟
+        if (!option) option = await waitForSkillMentionOption(GEM_SKILL_NAME, 2500);
+
+        // 4. 没选中技能就不要盲发：纯文本 @名字 发出去只会得到普通回答，
+        //    把内容留在输入框里，提示用户手点一下 @ 列表更靠谱。
+        if (!option) {
+            console.warn('[视频AI] 未等到技能列表，已停止自动发送');
+            showGeminiFallbackToast('没等到技能列表：内容已填好，请手动在 @ 列表选中「' + GEM_SKILL_NAME + '」后再发送');
+            return;
+        }
+
+        await selectSkillMentionOption(input, option);
+        placeCaretAtEnd(input);
+        await sleep(200);
+
+        // 5. 换行 + 视频链接
+        insertEditableLineBreak(input);
+        await sleep(120);
+        insertEditableText(input, videoUrl);
+
+        // 6. 等发送按钮可用再点
+        await sleep(400);
+        submitGeminiPrompt(input);
+    }
+
+    // 技能 @ 列表的候选容器定义已上移到分支派发之前（见 SKILL_MENTION_SELECTORS）
+
+    function normalizeMentionText(text) {
+        return String(text || '').replace(/\s+/g, '').toLowerCase();
+    }
+
+    // name 为空时只用来判断「列表有没有弹出来」
+    function findSkillMentionOption(name) {
+        const wanted = normalizeMentionText(name);
+        const nodes = [];
+
+        SKILL_MENTION_SELECTORS.forEach(selector => {
+            try {
+                document.querySelectorAll(selector).forEach(node => {
+                    if (nodes.indexOf(node) === -1) nodes.push(node);
+                });
+            } catch (e) { /* ignore */ }
+        });
+
+        let fallback = null;
+        for (const node of nodes) {
+            if (!isElementVisible(node)) continue;
+            if (!wanted) return node;
+
+            const text = normalizeMentionText(node.textContent);
+            if (!text) continue;
+            if (text.indexOf(wanted) !== -1) return node;
+            // 名字可能被省略号截断，退一步用前三字兜底
+            if (!fallback && text.indexOf(wanted.slice(0, 3)) !== -1) fallback = node;
+        }
+        return wanted ? fallback : null;
+    }
+
+    function waitForSkillMentionOption(name, timeout) {
+        return new Promise(resolve => {
+            const startedAt = Date.now();
+            const tick = () => {
+                const hit = findSkillMentionOption(name);
+                if (hit) { resolve(hit); return; }
+                if (Date.now() - startedAt >= timeout) { resolve(null); return; }
+                setTimeout(tick, 200);
+            };
+            tick();
+        });
+    }
+
+    // 点选技能条目：有的实现听 mousedown，有的听 click，两套都发一遍
+    async function selectSkillMentionOption(input, option) {
+        const target = option.querySelector('[role="option"]') || option;
+
+        ['pointerdown', 'mousedown', 'mouseup'].forEach(type => {
+            try {
+                const Ctor = (type === 'pointerdown' && window.PointerEvent) ? window.PointerEvent : MouseEvent;
+                target.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window }));
+            } catch (e) { /* ignore */ }
+        });
+
+        try { if (typeof target.click === 'function') target.click(); }
+        catch (e) { /* ignore */ }
+
+        await sleep(350);
+
+        // 列表没关掉说明没点中，补一次键盘选中
+        if (findSkillMentionOption(GEM_SKILL_NAME)) {
+            console.warn('[视频AI] 技能列表未关闭，改用回车选中');
+            pressEnterSafely(input);
+            await sleep(300);
+        }
+    }
+
+    // 只在技能列表还开着、且列表里确实有目标技能时才按回车
+    // （此时回车=选中条目；列表不在时回车会直接把消息发出去）
+    function pressEnterSafely(input) {
+        if (!findSkillMentionOption(GEM_SKILL_NAME)) return;
+        pressEnter(input);
+    }
+
+    function caretInside(editor) {
+        try {
+            const selection = window.getSelection();
+            const anchor = selection && selection.anchorNode;
+            return !!(anchor && editor.contains(anchor));
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function placeCaretAtEnd(editor) {
+        try {
+            editor.focus();
+            const selection = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false);
+            selection.removeAllRanges();
+            selection.addRange(range);
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // 模拟真人敲一个字符：先补 keydown/keypress，再插字，最后 keyup。
+    // 有些 @ 菜单只听 keydown 打开（不依赖文本变化），只插文本会弹不出来。
+    function typeEditableChar(editor, char) {
+        dispatchKeyEvent(editor, 'keydown', char);
+        dispatchKeyEvent(editor, 'keypress', char);
+        insertEditableText(editor, char);
+        dispatchKeyEvent(editor, 'keyup', char);
+    }
+
+    function dispatchKeyEvent(editor, type, char) {
+        try {
+            editor.dispatchEvent(new KeyboardEvent(type, {
+                bubbles: true,
+                cancelable: true,
+                key: char,
+                code: char === '@' ? 'Digit2' : '',
+                text: char
+            }));
+        } catch (e) { /* ignore */ }
+    }
+
+    // 等价于「真人敲字」：不整体覆盖，只在光标处插入，并补一次 input 事件
+    function insertEditableText(editor, text) {
+        if (!text) return;
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+            const proto = editor.tagName === 'TEXTAREA'
+                ? window.HTMLTextAreaElement.prototype
+                : window.HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            const next = (editor.value || '') + text;
+            if (setter) setter.call(editor, next);
+            else editor.value = next;
+            if (editor.setSelectionRange) editor.setSelectionRange(next.length, next.length);
+            editor.dispatchEvent(new InputEvent('input', {
+                bubbles: true,
+                cancelable: true,
+                inputType: 'insertText',
+                data: text
+            }));
+            return;
+        }
+
+        if (!caretInside(editor)) placeCaretAtEnd(editor);
+
+        let inserted = false;
+        try { inserted = document.execCommand('insertText', false, text); } catch (e) { inserted = false; }
+
+        if (!inserted) {
+            try {
+                const selection = window.getSelection();
+                if (selection && selection.rangeCount) {
+                    const range = selection.getRangeAt(0);
+                    range.deleteContents();
+                    const node = document.createTextNode(text);
+                    range.insertNode(node);
+                    range.setStartAfter(node);
+                    range.collapse(true);
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                } else {
+                    editor.appendChild(document.createTextNode(text));
+                }
+            } catch (e) {
+                editor.textContent = (editor.textContent || '') + text;
+            }
+
+            editor.dispatchEvent(new InputEvent('input', {
+                bubbles: true,
+                cancelable: true,
+                inputType: 'insertText',
+                data: text
+            }));
+        }
+    }
+
+    // 换行：优先 insertLineBreak（富文本编辑器认这个），不行再退纯文本换行/空格
+    function insertEditableLineBreak(editor) {
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+            insertEditableText(editor, '\n');
+            return;
+        }
+
+        let ok = false;
+        try { ok = document.execCommand('insertLineBreak', false, null); } catch (e) { ok = false; }
+        if (ok && hasLineBreak(editor)) return;
+
+        insertEditableText(editor, '\n');
+        if (hasLineBreak(editor)) return;
+
+        // 实在换不了行就空格隔开，Gemini 一样能识别技能 + 链接
+        insertEditableText(editor, ' ');
+    }
+
+    function hasLineBreak(editor) {
+        try {
+            if (/\n/.test(editor.innerText || '')) return true;
+            return !!editor.querySelector('br');
+        } catch (e) {
+            return false;
+        }
+    }
+
+    // 只负责点击发送，不碰输入框内容（内容已经按技能格式铺好了）
+    function submitGeminiPrompt(input) {
+        let attempts = 0;
+        const timer = setInterval(() => {
+            attempts++;
+
+            const sendBtn = findProviderSendButton(GEM_PROVIDER);
+            if (sendBtn) {
+                clearInterval(timer);
+                sendBtn.click();
+                console.info('[视频AI] 已点击发送');
+                return;
+            }
+
+            if (attempts >= 20) {
+                clearInterval(timer);
+                pressEnter(input);
+                console.info('[视频AI] 未找到发送按钮，尝试回车');
+            }
+        }, 250);
+    }
+
+    // 注入失败时给一条可见提示：内容已在剪贴板 / 输入框，手动补一下即可
+    function showGeminiFallbackToast(message) {
         try {
             const box = document.createElement('div');
-            box.textContent = '视频链接已复制到剪贴板，请在输入框按 Ctrl/⌘+V 粘贴后发送';
+            box.textContent = message ||
+                ('未能自动唤起技能：内容已复制，请粘贴后从 @ 列表选中「' + GEM_SKILL_NAME + '」再发送');
             box.style.cssText = 'position:fixed;top:16px;left:50%;transform:translateX(-50%);' +
                 'z-index:2147483647;background:#1a73e8;color:#fff;padding:10px 16px;' +
                 'border-radius:8px;font:14px/1.4 sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.25);';
