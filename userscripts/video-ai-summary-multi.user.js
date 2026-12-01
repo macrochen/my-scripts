@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.0
+// @version      1.9.1
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
