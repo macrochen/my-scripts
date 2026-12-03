@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.2
+// @version      1.9.3
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
@@ -2007,6 +2007,7 @@
         const input = await waitForGeminiComposer(20000);
         if (!input) {
             console.warn('[视频AI] 没找到 Gemini 输入框');
+            dumpMentionDiagnostics(null);
             showGeminiFallbackToast();
             return false;
         }
@@ -2042,12 +2043,13 @@
         }
 
         // 3. 还没命中就再等一会儿，覆盖网络/列表延迟
-        if (!option) option = await waitForSkillMentionOption(GEM_SKILL_NAME, 2500);
+        if (!option) option = await waitForSkillMentionOption(GEM_SKILL_NAME, 4000);
 
         // 4. 没选中技能就不要盲发：纯文本 @名字 发出去只会得到普通回答，
         //    把内容留在输入框里，提示用户手点一下 @ 列表更靠谱。
         if (!option) {
             console.warn('[视频AI] 未等到技能列表，已停止自动发送');
+            dumpMentionDiagnostics(input);
             showGeminiFallbackToast('没等到技能列表：内容已填好，请手动在 @ 列表选中「' + GEM_SKILL_NAME + '」后再发送');
             return false;
         }
@@ -2086,24 +2088,51 @@
         return true;
     }
 
-    // 输入框可能是空的、也可能在页面加载过程中被整体替换，
-    // 所以要求「连续两次拿到同一个元素」才算稳定。
+    // 输入框可能还没挂载、也可能在页面加载过程中被整体替换，
+    // 所以要求「连续两次拿到同一个元素」并且「真的能聚焦」才算数。
+    // 不能聚焦的元素基本可以判定选错了（隐藏/离屏/只读的编辑器），直接换下一个候选。
     async function waitForGeminiComposer(timeout) {
         const startedAt = Date.now();
+        const rejected = [];
         let last = null;
+
         while (Date.now() - startedAt < timeout) {
-            const current = findGeminiComposer();
-            if (current) {
-                if (current === last) return current;
-                last = current;
+            const candidate = findGeminiComposer(rejected);
+            if (candidate) {
+                if (candidate === last) {
+                    try { candidate.focus(); } catch (e) { /* ignore */ }
+                    const active = document.activeElement;
+                    const focused = active === candidate || (active && candidate.contains && candidate.contains(active));
+
+                    if (focused || !active) {
+                        console.info('[视频AI] 输入框确认:', describeNode(candidate), '聚焦=' + focused);
+                        return candidate;
+                    }
+
+                    console.warn('[视频AI] 元素无法聚焦，换下一个:', describeNode(candidate));
+                    rejected.push(candidate);
+                    last = null;
+                    continue;
+                }
+                last = candidate;
             }
             await sleep(500);
         }
-        return findGeminiComposer();
+
+        const fallback = findGeminiComposer(rejected);
+        if (fallback) console.warn('[视频AI] 输入框未确认，兜底使用:', describeNode(fallback));
+        return fallback;
     }
 
-    // 页面上可能有多个可编辑区（首页输入框、侧栏搜索等），按「像不像聊天输入框」打分取最高的
-    function findGeminiComposer() {
+    // 定位输入框。最可靠的锚点是「发送按钮」：
+    // 从发送按钮往上爬，第一个包含可编辑区的祖先，里面那个就是真正的聊天输入框。
+    // 纯按坐标/属性打分容易认成侧栏搜索框或隐藏的编辑器（字写进去了但界面空白）。
+    function findGeminiComposer(rejected) {
+        const skip = rejected || [];
+
+        const anchored = composerNearSendButton();
+        if (anchored && skip.indexOf(anchored) === -1) return anchored;
+
         const nodes = [];
         ['div[contenteditable="true"]', '[contenteditable="true"]', 'textarea'].forEach(selector => {
             try {
@@ -2117,6 +2146,7 @@
         let bestScore = -1;
 
         nodes.forEach(node => {
+            if (skip.indexOf(node) !== -1) return;
             if (!isElementVisible(node)) return;
 
             let score = 0;
@@ -2134,12 +2164,72 @@
                 if (rect.width >= 240) score += 2;
                 // 聊天输入框基本都在页面下半部分
                 if (rect.top > (window.innerHeight || 800) * 0.35) score += 2;
+                // 必须在视口里，避免写进离屏/隐藏的编辑器
+                if (rect.bottom > 0 && rect.top < (window.innerHeight || 800)) score += 2;
+                else score -= 6;
             } catch (e) { /* ignore */ }
 
             if (score > bestScore) { best = node; bestScore = score; }
         });
 
         return best;
+    }
+
+    // 锚点用的发送按钮：即使当前是 disabled 状态也要拿到（空输入框时它通常是禁用的）
+    function findGeminiSendButton() {
+        const selectors = [
+            'button[aria-label*="Send message"]',
+            'button[aria-label*="Send"]',
+            'button[aria-label*="发送"]',
+            '[role="button"][aria-label*="Send"]',
+            '[role="button"][aria-label*="发送"]',
+            'button[data-test-id*="send"]'
+        ];
+
+        const candidates = [];
+        selectors.forEach(selector => {
+            try {
+                document.querySelectorAll(selector).forEach(node => {
+                    if (candidates.indexOf(node) === -1) candidates.push(node);
+                });
+            } catch (e) { /* ignore */ }
+        });
+
+        return candidates.find(node => isRoughlyVisible(node)) || null;
+    }
+
+    // 只判断「看不看得见」，不管 disabled（发送按钮空输入框时是禁用的）
+    function isRoughlyVisible(node) {
+        if (!node) return false;
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return false;
+
+        const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+
+        try {
+            const rect = node.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) return true;
+        } catch (e) { /* ignore */ }
+
+        return node.offsetParent !== null;
+    }
+
+    function composerNearSendButton() {
+        const button = findGeminiSendButton();
+        if (!button) return null;
+
+        let node = button;
+        for (let depth = 0; depth < 8 && node; depth++) {
+            node = node.parentElement;
+            if (!node) break;
+            let editables = [];
+            try {
+                editables = Array.from(node.querySelectorAll('div[contenteditable="true"], [contenteditable="true"], textarea'));
+            } catch (e) { editables = []; }
+            const hit = editables.find(item => isElementVisible(item));
+            if (hit) return hit;
+        }
+        return null;
     }
 
     function composerText(editor) {
@@ -2219,7 +2309,90 @@
             // 名字可能被省略号截断，退一步用前三字兜底
             if (!fallback && text.indexOf(wanted.slice(0, 3)) !== -1) fallback = node;
         }
-        return wanted ? fallback : null;
+        if (fallback) return fallback;
+
+        // 固定选择器都没命中时，按「弹层 + 文字含技能名」再搜一遍
+        return wanted ? findSkillMentionByText(name) : null;
+    }
+
+    const MENTION_LAYER_HINT = /(menu|popup|overlay|suggest|mention|autocomplete|dropdown|listbox|picker)/i;
+
+    function looksLikePopupLayer(node) {
+        let cur = node;
+        for (let depth = 0; depth < 6 && cur && cur !== document.body; depth++) {
+            const role = (cur.getAttribute && cur.getAttribute('role')) || '';
+            if (/listbox|menu|dialog|grid|option/.test(role)) return true;
+
+            const cls = (typeof cur.className === 'string') ? cur.className : '';
+            if (cur.id && MENTION_LAYER_HINT.test(cur.id)) return true;
+            if (cls && MENTION_LAYER_HINT.test(cls)) return true;
+
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+
+    function nodeDepth(node) {
+        let depth = 0;
+        let cur = node;
+        while (cur && cur.parentElement) { depth++; cur = cur.parentElement; }
+        return depth;
+    }
+
+    // 兜底搜索：不认容器长什么样，只要能对上名字、在弹层里、又不在输入框里
+    function findSkillMentionByText(name) {
+        const wanted = normalizeMentionText(name);
+        if (!wanted) return null;
+
+        let best = null;
+        let bestDepth = -1;
+
+        let all = [];
+        try {
+            all = Array.from(document.querySelectorAll('[role="option"], [role="menuitem"], li, button, a, div, span'));
+        } catch (e) { all = []; }
+
+        all.forEach(node => {
+            if (typeof node.closest === 'function' && node.closest('[contenteditable="true"]')) return;
+
+            const text = normalizeMentionText(node.textContent);
+            if (!text || text.length > 120) return;
+            if (text.indexOf(wanted) === -1) return;
+            if (!isElementVisible(node)) return;
+            if (!looksLikePopupLayer(node)) return;
+
+            const depth = nodeDepth(node);
+            if (depth > bestDepth) { best = node; bestDepth = depth; }
+        });
+
+        return best;
+    }
+
+    // 失败时把现场情况打进控制台，下次不用再猜
+    function dumpMentionDiagnostics(composer) {
+        try {
+            const parts = [];
+            parts.push('composer=' + describeNode(composer) + ' text=' + JSON.stringify(composerText(composer).slice(0, 80)));
+            ['[role="listbox"]', '[role="menu"]', '[role="dialog"]', 'mat-option', '[contenteditable="true"]'].forEach(selector => {
+                let count = 0;
+                try { count = document.querySelectorAll(selector).length; } catch (e) { count = -1; }
+                parts.push(selector + '=' + count);
+            });
+            console.warn('[视频AI][诊断] ' + parts.join(' | '));
+        } catch (e) { /* ignore */ }
+    }
+
+    function describeNode(node) {
+        if (!node) return 'null';
+        const cls = (typeof node.className === 'string')
+            ? node.className.split(/\s+/).filter(Boolean).slice(0, 3).join('.')
+            : '';
+        let rect = '';
+        try {
+            const box = node.getBoundingClientRect();
+            rect = Math.round(box.top) + ',' + Math.round(box.width) + 'x' + Math.round(box.height);
+        } catch (e) { /* ignore */ }
+        return node.tagName + (node.id ? '#' + node.id : '') + (cls ? '.' + cls : '') + '[' + rect + ']';
     }
 
     function waitForSkillMentionOption(name, timeout) {
