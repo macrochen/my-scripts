@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.4
+// @version      1.9.5
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
@@ -2035,20 +2035,26 @@
             return false;
         }
 
-        // 2. 逐字符输入技能名：一次性粘贴有时不会让列表过滤，
-        //    边敲边比对，命中就停（列表是异步刷新的，所以每步都看一下）
-        let option = null;
-        for (const char of Array.from(GEM_SKILL_NAME)) {
-            typeEditableChar(input, char);
-            await sleep(120);
-            option = findSkillMentionOption(GEM_SKILL_NAME);
-            if (option) break;
+        // 2. 先只敲一个 @：大多数实现这时就把技能面板弹出来了，直接点选最省事，
+        //    也不会有「敲了一半的名字留在输入框」的问题。
+        let option = await waitForSkillMentionOption(GEM_SKILL_NAME, 2500);
+
+        // 3. 没弹出来再逐字符敲名字（边敲边比对，命中就停）
+        let typedCount = 1; // 已经有 1 个 @
+        if (!option) {
+            for (const char of Array.from(GEM_SKILL_NAME)) {
+                typeEditableChar(input, char);
+                typedCount++;
+                await sleep(120);
+                option = findSkillMentionOption(GEM_SKILL_NAME);
+                if (option) break;
+            }
         }
 
-        // 3. 还没命中就再等一会儿，覆盖网络/列表延迟
-        if (!option) option = await waitForSkillMentionOption(GEM_SKILL_NAME, 4000);
+        // 4. 还没命中就再等一会儿，覆盖网络/列表延迟
+        if (!option) option = await waitForSkillMentionOption(GEM_SKILL_NAME, 3000);
 
-        // 4. 没选中技能就不要盲发：纯文本 @名字 发出去只会得到普通回答，
+        // 5. 没选中技能就不要盲发：纯文本 @名字 发出去只会得到普通回答，
         //    把内容留在输入框里，提示用户手点一下 @ 列表更靠谱。
         if (!option) {
             console.warn('[视频AI] 未等到技能列表，已停止自动发送');
@@ -2060,32 +2066,50 @@
 
         await selectSkillMentionOption(input, option);
         placeCaretAtEnd(input);
-        await sleep(200);
+        await sleep(250);
 
-        // 5. 换行 + 视频链接
-        insertEditableLineBreak(input);
-        await sleep(120);
-        insertEditableText(input, videoUrl);
-        await sleep(200);
-
-        // 链接没写进去（部分编辑器会丢第二次输入）就补一次 paste
-        if (videoUrl && !composerText(input).includes(videoUrl.slice(-12))) {
-            console.warn('[视频AI] 链接没写进去，改试 paste');
-            pasteIntoComposer(input, videoUrl);
-            await sleep(300);
+        // 6. 点选之后清掉残留的纯文本「@油」之类（真页面里 chip 插进来了，
+        //    但脚本敲进去的字不在框架的文本模型里，可能留在原地）
+        const cleanOk = removeStrayMentionText(input, typedCount + 2);
+        if (!cleanOk || composerText(input).indexOf(GEM_SKILL_NAME) === -1) {
+            console.warn('[视频AI] 技能 chip 没稳住，停止发送');
+            dumpMentionDiagnostics(input);
+            showGeminiFallbackToast('没能选中技能：内容已填好，请手动点 @ 列表里的「' + GEM_SKILL_NAME + '」');
+            return false;
         }
 
-        // 6. 点发送，再确认输入框被清空
+        // 7. 换行 + 视频链接
+        insertEditableLineBreak(input);
+        await sleep(150);
+        insertEditableText(input, videoUrl);
+        await sleep(250);
+
+        // 链接没写进去（部分编辑器会丢第二次输入）就补一次 paste
+        if (!composerHasVideo(input, videoUrl)) {
+            console.warn('[视频AI] 链接没写进去，改试 paste');
+            pasteIntoComposer(input, videoUrl);
+            await sleep(400);
+        }
+
+        // 8. 硬性拦截：没有链接就绝不发送，否则会发出一条空的技能请求
+        if (!composerHasVideo(input, videoUrl)) {
+            console.warn('[视频AI] 链接始终没进输入框，停止发送');
+            dumpMentionDiagnostics(input);
+            showGeminiFallbackToast('链接没写进输入框，已停止发送，请手动粘贴链接后再发');
+            return false;
+        }
+
+        // 9. 点发送（绝不用回车，回车会直接发消息），再确认输入框被清空
         const clicked = await clickGeminiSend(input);
         if (!clicked) {
-            showGeminiFallbackToast('没找到发送按钮：内容已填好，请手动回车发送');
+            showGeminiFallbackToast('没找到发送按钮：内容已填好，请手动点发送');
             return false;
         }
 
         await sleep(1500);
         if (composerText(input).trim()) {
             console.warn('[视频AI] 发送后输入框仍有内容，可能没发出去');
-            showGeminiFallbackToast('消息似乎没发出去，输入框里还有内容，请手动回车');
+            showGeminiFallbackToast('消息似乎没发出去，输入框里还有内容，请手动点发送');
             return false;
         }
         return true;
@@ -2256,7 +2280,40 @@
         }
     }
 
-    // 点发送：等按钮可用（发出去之后按钮会变成 stop，所以拿到就点），兜底回车
+    // 点选后可能残留脚本敲进去的纯文本「@油…」：逐字删掉。
+    // 一旦技能名本身也要被删掉（说明删到 chip 了）立刻停手并返回 false。
+    function removeStrayMentionText(editor, maxDeletes) {
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') return true;
+
+        const limit = Math.min(Math.max(maxDeletes || 0, 0), 24);
+
+        for (let i = 0; i < limit; i++) {
+            const text = composerText(editor);
+            if (text.indexOf('@') === -1) return true;
+
+            placeCaretAtEnd(editor);
+            try { document.execCommand('delete'); } catch (e) { return false; }
+
+            if (composerText(editor).indexOf(GEM_SKILL_NAME) === -1) {
+                console.warn('[视频AI] 删除残留文字时把 chip 也删掉了');
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function composerHasVideo(input, videoUrl) {
+        const text = composerText(input);
+        if (!videoUrl) return true;
+        if (text.indexOf(videoUrl) !== -1) return true;
+
+        // 编辑器可能把链接拆成多段显示，退一步用 videoId 判断
+        const id = getYouTubeVideoId(videoUrl);
+        return !!(id && text.indexOf(id) !== -1);
+    }
+
+    // 点发送：等按钮可用（发出去之后按钮会变成 stop，所以拿到就点）。
+    // 找不到按钮就放弃，绝不按回车——回车会直接把消息发出去。
     function clickGeminiSend(input) {
         return new Promise(resolve => {
             let attempts = 0;
@@ -2274,9 +2331,8 @@
 
                 if (attempts >= 16) {
                     clearInterval(timer);
-                    pressEnter(input);
-                    console.info('[视频AI] 未找到发送按钮，尝试回车');
-                    resolve(true);
+                    console.warn('[视频AI] 没找到发送按钮，放弃自动发送');
+                    resolve(false);
                 }
             }, 250);
         });
@@ -2436,19 +2492,15 @@
 
         await sleep(350);
 
-        // 列表没关掉说明没点中，补一次键盘选中
+        // 面板没关掉说明没点中，再点一次同一条目。
+        // 这里**绝不能按回车**：面板一旦已经关了，回车就是「发送」，
+        // 会把还没拼上链接的半成品发出去（1.9.4 就是这么翻的车）。
         if (findSkillMentionOption(GEM_SKILL_NAME)) {
-            console.warn('[视频AI] 技能列表未关闭，改用回车选中');
-            pressEnterSafely(input);
-            await sleep(300);
+            console.warn('[视频AI] 技能列表未关闭，再点一次');
+            try { if (typeof target.click === 'function') target.click(); }
+            catch (e) { /* ignore */ }
+            await sleep(350);
         }
-    }
-
-    // 只在技能列表还开着、且列表里确实有目标技能时才按回车
-    // （此时回车=选中条目；列表不在时回车会直接把消息发出去）
-    function pressEnterSafely(input) {
-        if (!findSkillMentionOption(GEM_SKILL_NAME)) return;
-        pressEnter(input);
     }
 
     function caretInside(editor) {
