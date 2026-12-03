@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.5
+// @version      1.9.6
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
@@ -2003,11 +2003,48 @@
         });
     }
 
-    // 主流程：等输入框稳定 → @ → 逐字敲技能名 → 点选技能 → 换行 → 链接 → 发送
+    // composer 是否还活着：既要在文档里，又要有真实尺寸。
+    // 真机踩坑：Gemini 从首页切到会话视图会重建 composer，旧节点变成 0x0 却仍能写入，
+    // 于是脚本把字都敲进了一个不显示的幽灵元素，真正那个框一直是空的。
+    function isLiveComposer(node) {
+        if (!node) return false;
+        try {
+            if (!document.contains(node) && document.body && !document.body.contains(node)) return false;
+        } catch (e) { /* ignore */ }
+        try {
+            const rect = node.getBoundingClientRect();
+            if (rect.width < 40 || rect.height < 8) return false;
+        } catch (e) { return false; }
+        if (node.getAttribute && node.getAttribute('aria-hidden') === 'true') return false;
+        return true;
+    }
+
+    async function ensureLiveComposer(current, timeout) {
+        const limit = timeout || 6000;
+        const startedAt = Date.now();
+
+        while (Date.now() - startedAt < limit) {
+            if (isLiveComposer(current)) return current;
+            const next = findGeminiComposer([current]);
+            if (isLiveComposer(next)) {
+                console.info('[视频AI] 输入框被替换，已重新获取:', describeNode(next));
+                return next;
+            }
+            await sleep(300);
+        }
+
+        if (isLiveComposer(current)) return current;
+        console.warn('[视频AI] 输入框一直不可用:', describeNode(current));
+        return null;
+    }
+
+    // 主流程：等输入框稳定 → @ → 等技能面板 → 点选 → 换行 + 链接 → 发送
+    // Gemini 首页切到会话视图会把 composer 整个重建，所以每一步写入前都要
+    // 确认手里的节点还活着（isLiveComposer），死了就重新抓一个。
     async function runGeminiSkillTask(task) {
         const videoUrl = task.videoUrl || String(task.prompt || '').split('\n').pop() || '';
 
-        const input = await waitForGeminiComposer(20000);
+        let input = await waitForGeminiComposer(20000);
         if (!input) {
             console.warn('[视频AI] 没找到 Gemini 输入框');
             dumpMentionDiagnostics(null);
@@ -2016,12 +2053,31 @@
         }
         console.info('[视频AI] 输入框已就绪');
 
+        input = await ensureLiveComposer(input);
+        if (!input) {
+            showGeminiFallbackToast();
+            return false;
+        }
+
         placeCaretAtEnd(input);
-        await sleep(400);
+        await sleep(250);
 
         // 1. 敲一个 @，触发技能列表
         typeEditableChar(input, '@');
-        await sleep(700);
+        await sleep(800);
+
+        // 打字过程里 composer 可能被换掉，换掉后新节点是空的，得重敲
+        input = await ensureLiveComposer(input);
+        if (!input) {
+            showGeminiFallbackToast();
+            return false;
+        }
+
+        if (!composerText(input).includes('@')) {
+            console.info('[视频AI] 输入框被重置，重新敲 @');
+            typeEditableChar(input, '@');
+            await sleep(600);
+        }
 
         // 有的富文本编辑器不吃 execCommand，写不进去就退化成 paste
         if (!composerText(input).includes('@')) {
@@ -2035,17 +2091,18 @@
             return false;
         }
 
-        // 2. 先只敲一个 @：大多数实现这时就把技能面板弹出来了，直接点选最省事，
-        //    也不会有「敲了一半的名字留在输入框」的问题。
+        // 2. 只敲了 @ 就先等面板（真机敲 @ 就弹 Skills 列表），点中即止
         let option = await waitForSkillMentionOption(GEM_SKILL_NAME, 2500);
 
         // 3. 没弹出来再逐字符敲名字（边敲边比对，命中就停）
         let typedCount = 1; // 已经有 1 个 @
         if (!option) {
             for (const char of Array.from(GEM_SKILL_NAME)) {
+                input = await ensureLiveComposer(input);
+                if (!input) break;
                 typeEditableChar(input, char);
                 typedCount++;
-                await sleep(120);
+                await sleep(140);
                 option = findSkillMentionOption(GEM_SKILL_NAME);
                 if (option) break;
             }
@@ -2065,6 +2122,12 @@
         console.info('[视频AI] 已找到技能条目，准备点选');
 
         await selectSkillMentionOption(input, option);
+
+        input = await ensureLiveComposer(input);
+        if (!input) {
+            showGeminiFallbackToast();
+            return false;
+        }
         placeCaretAtEnd(input);
         await sleep(250);
 
@@ -2158,7 +2221,8 @@
         const skip = rejected || [];
 
         const anchored = composerNearSendButton();
-        if (anchored && skip.indexOf(anchored) === -1) return anchored;
+        // 锚点拿到的可能是被替换下来的幽灵节点（尺寸 0），必须再验一次
+        if (anchored && isLiveComposer(anchored) && skip.indexOf(anchored) === -1) return anchored;
 
         const nodes = [];
         ['div[contenteditable="true"]', '[contenteditable="true"]', 'textarea'].forEach(selector => {
