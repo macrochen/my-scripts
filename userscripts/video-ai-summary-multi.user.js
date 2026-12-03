@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.3
+// @version      1.9.4
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
@@ -361,6 +361,9 @@
         '[class*="autocomplete"] li',
         '[class*="suggestion"] li'
     ];
+
+    // 「像不像弹层」的关键字，同样必须在分支派发之前声明（TDZ）
+    const MENTION_LAYER_HINT = /(menu|popup|overlay|suggest|mention|autocomplete|dropdown|listbox|picker|skill)/i;
 
     // ================================================================
     //  AI 模型页面分支
@@ -2315,7 +2318,7 @@
         return wanted ? findSkillMentionByText(name) : null;
     }
 
-    const MENTION_LAYER_HINT = /(menu|popup|overlay|suggest|mention|autocomplete|dropdown|listbox|picker)/i;
+    // 弹层判定用的 MENTION_LAYER_HINT 已上移到分支派发之前（TDZ）
 
     function looksLikePopupLayer(node) {
         let cur = node;
@@ -2339,7 +2342,9 @@
         return depth;
     }
 
-    // 兜底搜索：不认容器长什么样，只要能对上名字、在弹层里、又不在输入框里
+    // 兜底搜索：不认容器长什么样，只要能对上名字、又不在输入框里
+    // 判据：① 在弹层容器里，或者 ② 文字短到基本就是「这一个技能」（截图上那种没有
+    // role 的 Skills 面板，只能靠文字长度认）
     function findSkillMentionByText(name) {
         const wanted = normalizeMentionText(name);
         if (!wanted) return null;
@@ -2359,7 +2364,10 @@
             if (!text || text.length > 120) return;
             if (text.indexOf(wanted) === -1) return;
             if (!isElementVisible(node)) return;
-            if (!looksLikePopupLayer(node)) return;
+
+            // 名字在这段文字里占的比例够高，就认为这是个「条目」而不是整块页面
+            const nameOnly = text.length <= wanted.length * 3;
+            if (!nameOnly && !looksLikePopupLayer(node)) return;
 
             const depth = nodeDepth(node);
             if (depth > bestDepth) { best = node; bestDepth = depth; }
@@ -2408,9 +2416,13 @@
         });
     }
 
-    // 点选技能条目：有的实现听 mousedown，有的听 click，两套都发一遍
+    // 点选技能条目：有的实现听 mousedown，有的听 click，两套都发一遍。
+    // 兜底搜索命中的可能只是条目里的一小段文字，所以先找它最近的可点击祖先。
     async function selectSkillMentionOption(input, option) {
-        const target = option.querySelector('[role="option"]') || option;
+        const clickable = (typeof option.closest === 'function')
+            ? (option.closest('[role="option"], [role="menuitem"], [role="button"], li, a, button') || option)
+            : option;
+        const target = clickable.querySelector('[role="option"]') || clickable;
 
         ['pointerdown', 'mousedown', 'mouseup'].forEach(type => {
             try {
