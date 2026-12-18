@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         视频 AI 总结 (B站/YouTube → 多模型)
 // @namespace    https://space.bilibili.com/398910090
-// @version      1.9.6
+// @version      1.9.7
 // @author       Ace & Macro
 // @description  B站：抓字幕并在新标签页打开所选 AI（DeepSeek/ChatGPT/Kimi/豆包/千问/元宝）自动总结；YouTube：首页及相关视频列表卡片悬停即可总结，可在 Google AI 模式、Google AI Studio 与 Gemini Skill 之间切换。
 // @match        *://*.bilibili.com/video/*
@@ -2038,7 +2038,50 @@
         return null;
     }
 
-    // 主流程：等输入框稳定 → @ → 等技能面板 → 点选 → 换行 + 链接 → 发送
+    // 清空输入框。Gemini 会把首页草稿存下来，上一次没发出去的内容（甚至上次的
+    // chip、链接、敲了一半的技能名）会在新标签里原样出现；不清掉的话脚本会
+    // 把这次的 @ 接在旧内容后面，@ 不在行首/词首，Skills 面板根本不弹，
+    // 然后又盲敲一遍技能名，越积越多。
+    function clearComposer(editor) {
+        if (!editor) return false;
+        if (editor.tagName === 'TEXTAREA' || editor.tagName === 'INPUT') {
+            try {
+                const proto = editor.tagName === 'TEXTAREA'
+                    ? window.HTMLTextAreaElement.prototype
+                    : window.HTMLInputElement.prototype;
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) setter.call(editor, ''); else editor.value = '';
+                editor.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'deleteContentBackward', data: '' }));
+            } catch (e) { /* ignore */ }
+            return !composerText(editor).trim();
+        }
+
+        if (!composerText(editor).trim()) return true;
+
+        // 首选：覆盖全选后删除（Range 方式，不依赖全页 selectAll）
+        try {
+            editor.focus();
+            const range = document.createRange();
+            range.selectNodeContents(editor);
+            const selection = window.getSelection();
+            selection.removeAllRanges();
+            selection.addRange(range);
+            document.execCommand('delete');
+        } catch (e) { /* ignore */ }
+
+        if (!composerText(editor).trim()) return true;
+
+        // 兜底：焦点在编辑器内时 selectAll + delete
+        try {
+            editor.focus();
+            document.execCommand('selectAll');
+            document.execCommand('delete');
+        } catch (e) { /* ignore */ }
+
+        return !composerText(editor).trim();
+    }
+
+    // 主流程：清空输入框 → @ → 等技能面板 → 点选 → 换行 + 链接 → 发送
     // Gemini 首页切到会话视图会把 composer 整个重建，所以每一步写入前都要
     // 确认手里的节点还活着（isLiveComposer），死了就重新抓一个。
     async function runGeminiSkillTask(task) {
@@ -2057,6 +2100,22 @@
         if (!input) {
             showGeminiFallbackToast();
             return false;
+        }
+
+        // 0. 清空残留：Gemini 草稿会把上次没发出去的内容原样带回新标签，
+        //    不清掉就会越叠越多，且 @ 不在开头不弹 Skills 面板。
+        const leftover = composerText(input).trim();
+        if (leftover) {
+            console.info('[视频AI] 输入框里有残留内容，先清空:', JSON.stringify(leftover.slice(0, 120)));
+            const cleared = clearComposer(input);
+            if (!cleared) {
+                console.warn('[视频AI] 输入框清不干净，停止自动填充');
+                dumpMentionDiagnostics(input);
+                showGeminiFallbackToast('输入框里有上次没发出去的内容，请手动清空后再试');
+                return false;
+            }
+            placeCaretAtEnd(input);
+            await sleep(250);
         }
 
         placeCaretAtEnd(input);
@@ -2088,6 +2147,16 @@
         if (!composerText(input).includes('@')) {
             console.warn('[视频AI] 输入框完全拒绝写入');
             showGeminiFallbackToast('输入框拒绝脚本写入：内容已复制，请按 ⌘V 粘贴后从 @ 列表选「' + GEM_SKILL_NAME + '」');
+            return false;
+        }
+
+        // 敲完 @ 之后输入框里应当只有这一个 @，否则说明还有残留，
+        // 后续点选/发送都会带上脏内容，直接停手。
+        const afterAt = composerText(input).trim();
+        if (afterAt !== '@') {
+            console.warn('[视频AI] 敲完 @ 后输入框内容异常，停止自动填充:', JSON.stringify(afterAt.slice(0, 120)));
+            dumpMentionDiagnostics(input);
+            showGeminiFallbackToast('输入框里有残留内容，请手动清空 Gemini 输入框后再试');
             return false;
         }
 
@@ -2154,11 +2223,15 @@
             await sleep(400);
         }
 
-        // 8. 硬性拦截：没有链接就绝不发送，否则会发出一条空的技能请求
-        if (!composerHasVideo(input, videoUrl)) {
-            console.warn('[视频AI] 链接始终没进输入框，停止发送');
+        // 8. 硬性拦截：没有链接就绝不发送，否则会发出一条空的技能请求；
+        //    同时校验「只有一个链接、一个技能名」，防止旧残留混进来
+        const finalText = composerText(input);
+        const linkCount = (finalText.match(/youtube\.com\/watch\?v=/g) || []).length;
+        const skillCount = finalText.split(GEM_SKILL_NAME).length - 1;
+        if (!composerHasVideo(input, videoUrl) || linkCount !== 1 || skillCount !== 1) {
+            console.warn('[视频AI] 输入框内容不干净，停止发送:', JSON.stringify(finalText.slice(0, 160)));
             dumpMentionDiagnostics(input);
-            showGeminiFallbackToast('链接没写进输入框，已停止发送，请手动粘贴链接后再发');
+            showGeminiFallbackToast('输入框里有重复内容，已停止发送，请手动清空后重试');
             return false;
         }
 
