@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 回答发送到 ZenMark (DeepSeek & Kimi & Gemini & 元宝 & AI Studio & Google AI Mode)
 // @namespace    https://github.com/macrochen/ZenMark
-// @version      1.5.14
+// @version      1.5.15
 // @description  复用 DeepSeek、Kimi、Gemini、腾讯元宝、Google AI Studio、Google AI Mode 原生复制能力（AI Mode 无复制按钮时自动转 Markdown），一键发送至 ZenMark 阅读
 // @author       macrochen
 // @match        *://chat.deepseek.com/*
@@ -27,7 +27,7 @@
     'use strict';
 
     // 脚本版本（与头部 @version 保持一致，诊断时用于确认实际运行的是哪一版）
-    const ZENMARK_SCRIPT_VERSION = '1.5.14';
+    const ZENMARK_SCRIPT_VERSION = '1.5.15';
 
     // 线上部署服务地址
     const ZENMARK_API_URL = 'https://zenmark-bxx.pages.dev/api/read';
@@ -133,11 +133,8 @@
         }
 
         if (hostname.includes('aistudio.google.com')) {
-            // AI Studio 标题常为 “Google AI Studio” 或 “会话标题 - Google AI Studio”
-            title = title
-                .replace(/\s*[-–—|]\s*Google\s*AI\s*Studio\s*$/i, '')
-                .replace(/^Google\s*AI\s*Studio$/i, '')
-                .trim();
+            // AI Studio 标题常为 “会话标题 - Google AI Studio” / “... | AI Studio”
+            title = title.replace(/\s*[|\-–—]\s*(?:Google\s*)?AI Studio\s*$/i, '').trim();
         }
 
         if (hostname.includes('yuanbao.tencent.com')) {
@@ -1989,112 +1986,24 @@
         deepseekRetryTimer = setTimeout(tick, 250);
     }
 
-    // ================= Google AI Studio 专属注入 ================= //
-
-    function isAIStudioUserTurn(turn) {
-        const nativeType = (turn.getAttribute('data-turn-type') || '').toLowerCase();
-        if (nativeType) return nativeType === 'user';
-        const container = turn.querySelector('.virtual-scroll-container, .chat-turn-container');
-        const role = container
-            ? (container.getAttribute('data-turn-role') || container.getAttribute('data-turn-type') || '')
-            : '';
-        if (role && role.toLowerCase() === 'user') return true;
-        return !!turn.querySelector('.chat-turn-container.user');
-    }
-
-    function findAIStudioCopyButton(container) {
-        const btns = Array.from(container.querySelectorAll('button, [role="button"]'));
-        return btns.find(btn => {
-            if (btn.closest('.ai-zenmark-btn, .ai-md-download-btn')) return false;
-            const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${(btn.textContent || '').trim()}`.trim();
-            if (!label) return false;
-            if (/code|代码/i.test(label)) return false;
-            return /copy|复制/i.test(label);
-        }) || null;
-    }
-
-    function findAIStudioCopyMarkdownItem() {
-        const re = /(?:copy\s+markdown|copy\s+response|复制.*markdown|复制回答|复制为\s*markdown)/i;
-        const selectors = [
-            '.cdk-overlay-container .mat-mdc-menu-item',
-            '.mat-mdc-menu-item',
-            'button[mat-menu-item]',
-            '[role="menuitem"]'
-        ];
-        const seen = [];
-        for (let s = 0; s < selectors.length; s++) {
-            const nodes = document.querySelectorAll(selectors[s]);
-            for (let i = 0; i < nodes.length; i++) {
-                const el = nodes[i];
-                if (seen.indexOf(el) !== -1) continue;
-                seen.push(el);
-                if (re.test(normalizeText(el)) && isVisible(el)) return el;
-            }
-        }
-        const markdownSpan = document.querySelector('span.copy-markdown-button');
-        if (markdownSpan && isVisible(markdownSpan)) {
-            return markdownSpan.closest('button, [role="menuitem"], .mat-mdc-menu-item') || markdownSpan;
-        }
-        return null;
-    }
-
-    async function copyAIStudioResponse(btn, turn, actions) {
-        const copyBtn = findAIStudioCopyButton(actions);
-        if (copyBtn) {
-            startNativeCopy(btn, copyBtn);
-            return;
-        }
-
-        // 兜底：没有直接复制按钮时，走「更多 / Open options」菜单里的 Copy markdown
-        startTiming();
-        markTiming('click');
-        setPendingStatus(btn, '⏳ 提取中');
-
-        const optionsBtn = turn.querySelector(
-            'ms-chat-turn-options button.mat-mdc-menu-trigger, button[aria-label="Open options"], button[aria-label="打开选项"], button[aria-label*="options" i], button[aria-label*="更多选项"]'
-        );
-        if (!optionsBtn) {
-            finishStatus(btn, '❌ 找不到复制按钮');
-            setTimeout(() => setBtnStatus(btn, '📖 ZenMark'), 2500);
-            return;
-        }
-
-        for (let attempt = 0; attempt < 2; attempt++) {
-            optionsBtn.click();
-            const item = await waitFor(findAIStudioCopyMarkdownItem, 700, 25);
-            if (item) {
-                markTiming('menuFound');
-                armIntercept(btn);
-                markTiming('menuClick');
-                item.click();
-                return;
-            }
-            optionsBtn.click();
-            await sleep(150);
-        }
-
-        logTiming({ error: '未找到复制菜单' });
-        finishStatus(btn, '❌ 未找到复制菜单');
-        setTimeout(() => setBtnStatus(btn, '📖 ZenMark'), 2500);
-    }
-
+    // ================= AI Studio 专属注入 ================= //
     function injectAIStudioButtons() {
-        document.querySelectorAll('ms-chat-turn').forEach(turn => {
-            if (isAIStudioUserTurn(turn)) return;
-            const actions = turn.querySelector('.actions-container .actions') || turn.querySelector('.actions-container');
-            if (!actions) return;
-            if (actions.querySelector('.ai-zenmark-btn')) return;
+        const strips = document.querySelectorAll('.turn-action-strip[role="toolbar"], .turn-action-strip');
+        strips.forEach(strip => {
+            if (isInsideTopBar(strip)) return;
+            const copyBtn = strip.querySelector('button.copy-turn-button, button[aria-label="Copy"], button[aria-label*="复制" i]');
+            if (!copyBtn) return;
 
-            const copyBtn = findAIStudioCopyButton(actions);
-            const btn = createZenMarkBtn(function (b) {
-                copyAIStudioResponse(b, turn, actions);
-            });
-            btn.style.marginLeft = '8px';
-            if (copyBtn) {
-                copyBtn.insertAdjacentElement('afterend', btn);
-            } else {
-                actions.appendChild(btn);
+            const existing = strip.querySelector('.ai-zenmark-btn');
+            if (existing) {
+                if (existing.previousElementSibling === copyBtn) return;
+                existing.remove();
             }
+
+            const btn = createZenMarkBtn(copyBtn);
+            btn.classList.remove('icon-button');
+            btn.style.marginLeft = '8px';
+            copyBtn.insertAdjacentElement('afterend', btn);
         });
     }
 
