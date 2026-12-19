@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 助手回答 Markdown 下载器 (DeepSeek & Kimi & Gemini)
 // @namespace    http://tampermonkey.net/
-// @version      1.15
+// @version      1.16
 // @description  重用 DeepSeek、Kimi 和 Gemini 原生的复制功能，将回答原样下载为 Markdown 文件
 // @author       You
 // @match        *://chat.deepseek.com/*
@@ -187,86 +187,81 @@
     }
 
     // ================= DeepSeek 操作栏识别 ================= //
-    // DeepSeek 的图标按钮常被再包一层 tooltip 容器，btn.parentElement 未必是整条操作栏；
-    // 这里从复制按钮向上找到“短高度、含多个图标控件”的真正操作栏。
+    // 不再依赖“父容器直接子按钮数 >= 3”的假设（DeepSeek 图标常被 tooltip 包装层或分组容器包住）。
+    // 改为以复制按钮为锚点：只要它周围 4 层内存在其他操作按钮，就把 MD 按钮插到它紧邻的后一个兄弟位置。
 
-    const DS_EXCLUDE_ANCESTOR = 'header, nav, [role="banner"], pre, code';
+    const DS_EXCLUDE_ANCESTOR = 'header, nav, [role="banner"], aside, pre, code, [class*="code-block" i], [class*="codeblock" i]';
 
-    function isDSControlLike(child) {
-        if (!child) return false;
-        return child.tagName === 'BUTTON' ||
-            child.getAttribute('role') === 'button' ||
-            !!child.querySelector('button, [role="button"], svg');
-    }
-
-    function findDeepSeekToolbar(startEl) {
-        let el = startEl && startEl.parentElement;
-        for (let depth = 0; el && depth < 5; el = el.parentElement, depth++) {
-            if (el === document.body || el === document.documentElement) return null;
-            if (el.closest('header, nav, [role="banner"]')) return null;
-            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            if (rect && rect.height > 140) return null; // 已爬到消息正文/列表容器
-            const controls = Array.from(el.children).filter(isDSControlLike);
-            if (controls.length >= 3) return el;
-        }
-        return null;
+    function isDSExcluded(el) {
+        if (!el) return true;
+        if (el.closest(DS_EXCLUDE_ANCESTOR)) return true;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return true; // 隐藏元素
+        if (rect.top < 80 && rect.height < 90) return true;     // 顶栏
+        if (rect.width > 0 && rect.right < 260) return true;    // 左侧边栏
+        return false;
     }
 
     function isDeepSeekCopyLabel(el) {
         const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim().toLowerCase();
+        if (!label) return false;
+        if (label.includes('代码') || label.includes('code block') || label.includes('codeblock')) return false;
         return label.includes('copy') || label.includes('复制');
     }
 
-    function collectDeepSeekCopyTargets() {
-        const results = [];
-        const seenToolbars = [];
+    function isDSOwnButton(b) {
+        return !!(b.closest && b.closest('.ai-md-download-btn, .ai-zenmark-btn'));
+    }
+
+    function findDSActionBar(startEl, minControls) {
+        let el = startEl && startEl.parentElement;
+        for (let depth = 0; el && depth < 4; el = el.parentElement, depth++) {
+            if (el === document.body || el === document.documentElement) break;
+            const count = Array.from(el.querySelectorAll('button, [role="button"], a')).filter(b => !isDSOwnButton(b)).length;
+            if (count >= minControls) return el;
+        }
+        return null;
+    }
+
+    function findDeepSeekCopyButtons() {
+        const buttons = [];
+        const seen = [];
 
         // 1) 优先按复制按钮的 aria-label / title 找锚点
         Array.from(document.querySelectorAll('button, [role="button"], a')).forEach(btn => {
-            if (btn.closest('.ai-md-download-btn, .ai-zenmark-btn')) return;
-            if (btn.closest(DS_EXCLUDE_ANCESTOR)) return;
+            if (isDSOwnButton(btn)) return;
+            if (isDSExcluded(btn)) return;
             if (!isDeepSeekCopyLabel(btn)) return;
-            const toolbar = findDeepSeekToolbar(btn);
-            if (!toolbar || seenToolbars.indexOf(toolbar) !== -1) return;
-            seenToolbars.push(toolbar);
-            results.push({ copyBtn: btn, toolbar });
+            if (!findDSActionBar(btn, 3)) return;
+            if (seen.indexOf(btn) !== -1) return;
+            seen.push(btn);
+            buttons.push(btn);
         });
 
-        // 2) 兜底：没有 aria-label 的复制按钮，按“操作栏第一个图标控件”识别
-        Array.from(document.querySelectorAll('svg')).forEach(svg => {
-            const btn = svg.closest('button, [role="button"], a');
-            if (!btn || btn.closest('.ai-md-download-btn, .ai-zenmark-btn')) return;
-            if (btn.closest(DS_EXCLUDE_ANCESTOR)) return;
-            const toolbar = findDeepSeekToolbar(btn);
-            if (!toolbar || seenToolbars.indexOf(toolbar) !== -1) return;
-            const controls = Array.from(toolbar.children).filter(isDSControlLike);
-            if (controls.length < 4) return;
-            const first = controls[0];
-            const firstBtn = first.matches('button, [role="button"], a')
-                ? first
-                : first.querySelector('button, [role="button"], a');
-            if (!firstBtn) return;
-            seenToolbars.push(toolbar);
-            results.push({ copyBtn: firstBtn, toolbar });
-        });
+        // 2) 兜底：没有 aria-label 的复制按钮，取操作栏第一个图标按钮（需 ≥4 个按钮，避开普通分组）
+        if (!buttons.length) {
+            Array.from(document.querySelectorAll('svg')).forEach(svg => {
+                const btn = svg.closest('button, [role="button"], a');
+                if (!btn || isDSOwnButton(btn)) return;
+                if (isDSExcluded(btn)) return;
+                const bar = findDSActionBar(btn, 4);
+                if (!bar || seen.indexOf(bar) !== -1) return;
+                const first = Array.from(bar.querySelectorAll('button, [role="button"], a'))
+                    .filter(b => !isDSOwnButton(b) && !isDSExcluded(b) && b.querySelector('svg'))[0];
+                if (!first) return;
+                seen.push(bar);
+                buttons.push(first);
+            });
+        }
 
-        return results;
+        return buttons;
     }
 
     function injectDeepSeekButtons() {
-        collectDeepSeekCopyTargets().forEach(({ copyBtn, toolbar }) => {
-            if (toolbar.querySelector('.ai-md-download-btn')) return;
-            const downloadBtn = createDownloadBtn(copyBtn);
-            // 找到复制按钮在操作栏里的顶层子节点，把 MD 按钮插到它后面，与整行图标同排
-            let topChild = copyBtn;
-            while (topChild.parentElement && topChild.parentElement !== toolbar) {
-                topChild = topChild.parentElement;
-            }
-            if (topChild.parentElement === toolbar) {
-                topChild.insertAdjacentElement('afterend', downloadBtn);
-            } else {
-                toolbar.appendChild(downloadBtn);
-            }
+        findDeepSeekCopyButtons().forEach(copyBtn => {
+            const next = copyBtn.nextElementSibling;
+            if (next && next.classList && next.classList.contains('ai-md-download-btn')) return;
+            copyBtn.insertAdjacentElement('afterend', createDownloadBtn(copyBtn));
         });
     }
 

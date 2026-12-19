@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 回答发送到 ZenMark (DeepSeek & Kimi & Gemini & 元宝 & Google AI Mode)
 // @namespace    https://github.com/macrochen/ZenMark
-// @version      1.5.11
+// @version      1.5.12
 // @description  复用 DeepSeek、Kimi、Gemini、腾讯元宝、Google AI Mode 原生复制能力（AI Mode 无复制按钮时自动转 Markdown），一键发送至 ZenMark 阅读
 // @author       macrochen
 // @match        *://chat.deepseek.com/*
@@ -26,7 +26,7 @@
     'use strict';
 
     // 脚本版本（与头部 @version 保持一致，诊断时用于确认实际运行的是哪一版）
-    const ZENMARK_SCRIPT_VERSION = '1.5.11';
+    const ZENMARK_SCRIPT_VERSION = '1.5.12';
 
     // 线上部署服务地址
     const ZENMARK_API_URL = 'https://zenmark-bxx.pages.dev/api/read';
@@ -1836,74 +1836,87 @@
     }
 
     // ================= DeepSeek 操作栏识别 ================= //
-    // DeepSeek 的图标按钮常被再包一层 tooltip 容器，且按钮节点本身不一定是 button/role=button，
-    // 只看 btn.parentElement 很容易落到单按钮包装层，导致“按钮数 >= 3”永远不成立、按钮注入不出来。
-    // 这里改为从复制按钮向上找真正的回答操作栏（短高度、含多个图标控件）。
+    // 不再依赖“父容器直接子按钮数 >= 3”的假设（DeepSeek 图标常被 tooltip 包装层或分组容器包住）。
+    // 改为以复制按钮为锚点：只要它周围 4 层内存在其他操作按钮，就把 ZenMark 按钮插到它紧邻的后一个兄弟位置。
 
-    const DS_EXCLUDE_ANCESTOR = 'header, nav, [role="banner"], pre, code';
+    const DS_EXCLUDE_ANCESTOR = 'header, nav, [role="banner"], aside, pre, code, [class*="code-block" i], [class*="codeblock" i]';
 
-    function isDSControlLike(child) {
-        if (!child) return false;
-        return child.tagName === 'BUTTON' ||
-            child.getAttribute('role') === 'button' ||
-            !!child.querySelector('button, [role="button"], svg');
-    }
-
-    function findDeepSeekToolbar(startEl) {
-        let el = startEl && startEl.parentElement;
-        for (let depth = 0; el && depth < 5; el = el.parentElement, depth++) {
-            if (el === document.body || el === document.documentElement) return null;
-            if (el.closest('header, nav, [role="banner"]')) return null;
-            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-            if (rect && rect.height > 140) return null; // 已爬到消息正文/列表容器
-            const controls = Array.from(el.children).filter(isDSControlLike);
-            if (controls.length >= 3) return el;
-        }
-        return null;
+    function isDSExcluded(el) {
+        if (!el) return true;
+        if (el.closest(DS_EXCLUDE_ANCESTOR)) return true;
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return true; // 隐藏元素
+        if (rect.top < 80 && rect.height < 90) return true;     // 顶栏
+        if (rect.width > 0 && rect.right < 260) return true;    // 左侧边栏
+        return false;
     }
 
     function isDeepSeekCopyLabel(el) {
         const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim().toLowerCase();
-        return label.includes('复制') || label.includes('copy');
+        if (!label) return false;
+        if (label.includes('代码') || label.includes('code block') || label.includes('codeblock')) return false;
+        return label.includes('copy') || label.includes('复制');
     }
 
-    function resolveDSFirstControlBtn(toolbar) {
-        const controls = Array.from(toolbar.children).filter(isDSControlLike);
-        if (!controls.length) return null;
-        const first = controls[0];
-        if (first.matches('button, [role="button"], a')) return first;
-        return first.querySelector('button, [role="button"], a');
+    function isDSOwnButton(b) {
+        return !!(b.closest && b.closest('.ai-zenmark-btn, .ai-md-download-btn'));
+    }
+
+    function findDSActionBar(startEl, minControls) {
+        let el = startEl && startEl.parentElement;
+        for (let depth = 0; el && depth < 4; el = el.parentElement, depth++) {
+            if (el === document.body || el === document.documentElement) break;
+            const count = Array.from(el.querySelectorAll('button, [role="button"], a')).filter(b => !isDSOwnButton(b)).length;
+            if (count >= minControls) return el;
+        }
+        return null;
+    }
+
+    function findDeepSeekCopyButtons() {
+        const buttons = [];
+        const seen = [];
+
+        // 1) 优先按复制按钮的 aria-label / title 找锚点
+        Array.from(document.querySelectorAll('button, [role="button"], a')).forEach(btn => {
+            if (isDSOwnButton(btn)) return;
+            if (isDSExcluded(btn)) return;
+            if (!isDeepSeekCopyLabel(btn)) return;
+            if (!findDSActionBar(btn, 3)) return;
+            if (seen.indexOf(btn) !== -1) return;
+            seen.push(btn);
+            buttons.push(btn);
+        });
+
+        // 2) 兜底：没有 aria-label 的复制按钮，取操作栏第一个图标按钮（需 ≥4 个按钮，避开普通分组）
+        if (!buttons.length) {
+            Array.from(document.querySelectorAll('svg')).forEach(svg => {
+                const btn = svg.closest('button, [role="button"], a');
+                if (!btn || isDSOwnButton(btn)) return;
+                if (isDSExcluded(btn)) return;
+                const bar = findDSActionBar(btn, 4);
+                if (!bar || seen.indexOf(bar) !== -1) return;
+                const first = Array.from(bar.querySelectorAll('button, [role="button"], a'))
+                    .filter(b => !isDSOwnButton(b) && !isDSExcluded(b) && b.querySelector('svg'))[0];
+                if (!first) return;
+                seen.push(bar);
+                buttons.push(first);
+            });
+        }
+
+        return buttons;
     }
 
     function injectDeepSeekButtons() {
-        const seenToolbars = [];
-
-        // 1) 优先按复制按钮的 aria-label / title 找锚点
-        Array.from(document.querySelectorAll('button, [role="button"], a')).forEach(copyBtn => {
-            if (copyBtn.closest('.ai-zenmark-btn')) return;
-            if (copyBtn.closest(DS_EXCLUDE_ANCESTOR)) return;
-            if (!isDeepSeekCopyLabel(copyBtn)) return;
-            const toolbar = findDeepSeekToolbar(copyBtn);
-            if (!toolbar || seenToolbars.indexOf(toolbar) !== -1) return;
-            seenToolbars.push(toolbar);
-            if (!toolbar.querySelector('.ai-zenmark-btn')) {
-                toolbar.appendChild(createZenMarkBtn(copyBtn));
+        findDeepSeekCopyButtons().forEach(copyBtn => {
+            const next = copyBtn.nextElementSibling;
+            // 复制按钮后面紧邻的 1~2 个兄弟里已有 ZenMark（或 MD + ZenMark）就不再重复插入
+            let sib = next;
+            for (let i = 0; sib && i < 2; i++, sib = sib.nextElementSibling) {
+                if (sib.classList && sib.classList.contains('ai-zenmark-btn')) return;
             }
-        });
-
-        // 2) 兜底：没有 aria-label 的复制按钮，按“操作栏第一个图标控件”识别
-        Array.from(document.querySelectorAll('svg')).forEach(svg => {
-            const btn = svg.closest('button, [role="button"], a');
-            if (!btn || btn.closest('.ai-zenmark-btn')) return;
-            if (btn.closest(DS_EXCLUDE_ANCESTOR)) return;
-            const toolbar = findDeepSeekToolbar(btn);
-            if (!toolbar || seenToolbars.indexOf(toolbar) !== -1) return;
-            const controls = Array.from(toolbar.children).filter(isDSControlLike);
-            if (controls.length < 4) return;
-            seenToolbars.push(toolbar);
-            if (toolbar.querySelector('.ai-zenmark-btn')) return;
-            const firstBtn = resolveDSFirstControlBtn(toolbar);
-            if (firstBtn) toolbar.appendChild(createZenMarkBtn(firstBtn));
+            // 若 MD 按钮已经紧跟在复制按钮后面，则把 ZenMark 排在 MD 后面
+            const anchor = (next && next.classList && next.classList.contains('ai-md-download-btn')) ? next : copyBtn;
+            anchor.insertAdjacentElement('afterend', createZenMarkBtn(copyBtn));
         });
     }
 
