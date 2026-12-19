@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AI 回答发送到 ZenMark (DeepSeek & Kimi & Gemini & 元宝 & Google AI Mode)
 // @namespace    https://github.com/macrochen/ZenMark
-// @version      1.5.10
+// @version      1.5.11
 // @description  复用 DeepSeek、Kimi、Gemini、腾讯元宝、Google AI Mode 原生复制能力（AI Mode 无复制按钮时自动转 Markdown），一键发送至 ZenMark 阅读
 // @author       macrochen
 // @match        *://chat.deepseek.com/*
@@ -26,7 +26,7 @@
     'use strict';
 
     // 脚本版本（与头部 @version 保持一致，诊断时用于确认实际运行的是哪一版）
-    const ZENMARK_SCRIPT_VERSION = '1.5.10';
+    const ZENMARK_SCRIPT_VERSION = '1.5.11';
 
     // 线上部署服务地址
     const ZENMARK_API_URL = 'https://zenmark-bxx.pages.dev/api/read';
@@ -1831,24 +1831,80 @@
         }
         // 5. DeepSeek
         else if (hostname.includes('deepseek.com')) {
-            const svgs = document.querySelectorAll('svg');
-            svgs.forEach(svg => {
-                const btn = svg.closest('[role="button"], button, a');
-                if (!btn) return;
-
-                const actionBar = btn.parentElement;
-                if (actionBar && !actionBar.querySelector('.ai-zenmark-btn')) {
-                    const actionBtns = Array.from(actionBar.children).filter(child =>
-                        child.tagName === 'BUTTON' ||
-                        child.getAttribute('role') === 'button' ||
-                        child.querySelector('svg')
-                    );
-                    if (actionBtns.length >= 3) {
-                        actionBar.appendChild(createZenMarkBtn(actionBtns[0]));
-                    }
-                }
-            });
+            injectDeepSeekButtons();
         }
+    }
+
+    // ================= DeepSeek 操作栏识别 ================= //
+    // DeepSeek 的图标按钮常被再包一层 tooltip 容器，且按钮节点本身不一定是 button/role=button，
+    // 只看 btn.parentElement 很容易落到单按钮包装层，导致“按钮数 >= 3”永远不成立、按钮注入不出来。
+    // 这里改为从复制按钮向上找真正的回答操作栏（短高度、含多个图标控件）。
+
+    const DS_EXCLUDE_ANCESTOR = 'header, nav, [role="banner"], pre, code';
+
+    function isDSControlLike(child) {
+        if (!child) return false;
+        return child.tagName === 'BUTTON' ||
+            child.getAttribute('role') === 'button' ||
+            !!child.querySelector('button, [role="button"], svg');
+    }
+
+    function findDeepSeekToolbar(startEl) {
+        let el = startEl && startEl.parentElement;
+        for (let depth = 0; el && depth < 5; el = el.parentElement, depth++) {
+            if (el === document.body || el === document.documentElement) return null;
+            if (el.closest('header, nav, [role="banner"]')) return null;
+            const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (rect && rect.height > 140) return null; // 已爬到消息正文/列表容器
+            const controls = Array.from(el.children).filter(isDSControlLike);
+            if (controls.length >= 3) return el;
+        }
+        return null;
+    }
+
+    function isDeepSeekCopyLabel(el) {
+        const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim().toLowerCase();
+        return label.includes('复制') || label.includes('copy');
+    }
+
+    function resolveDSFirstControlBtn(toolbar) {
+        const controls = Array.from(toolbar.children).filter(isDSControlLike);
+        if (!controls.length) return null;
+        const first = controls[0];
+        if (first.matches('button, [role="button"], a')) return first;
+        return first.querySelector('button, [role="button"], a');
+    }
+
+    function injectDeepSeekButtons() {
+        const seenToolbars = [];
+
+        // 1) 优先按复制按钮的 aria-label / title 找锚点
+        Array.from(document.querySelectorAll('button, [role="button"], a')).forEach(copyBtn => {
+            if (copyBtn.closest('.ai-zenmark-btn')) return;
+            if (copyBtn.closest(DS_EXCLUDE_ANCESTOR)) return;
+            if (!isDeepSeekCopyLabel(copyBtn)) return;
+            const toolbar = findDeepSeekToolbar(copyBtn);
+            if (!toolbar || seenToolbars.indexOf(toolbar) !== -1) return;
+            seenToolbars.push(toolbar);
+            if (!toolbar.querySelector('.ai-zenmark-btn')) {
+                toolbar.appendChild(createZenMarkBtn(copyBtn));
+            }
+        });
+
+        // 2) 兜底：没有 aria-label 的复制按钮，按“操作栏第一个图标控件”识别
+        Array.from(document.querySelectorAll('svg')).forEach(svg => {
+            const btn = svg.closest('button, [role="button"], a');
+            if (!btn || btn.closest('.ai-zenmark-btn')) return;
+            if (btn.closest(DS_EXCLUDE_ANCESTOR)) return;
+            const toolbar = findDeepSeekToolbar(btn);
+            if (!toolbar || seenToolbars.indexOf(toolbar) !== -1) return;
+            const controls = Array.from(toolbar.children).filter(isDSControlLike);
+            if (controls.length < 4) return;
+            seenToolbars.push(toolbar);
+            if (toolbar.querySelector('.ai-zenmark-btn')) return;
+            const firstBtn = resolveDSFirstControlBtn(toolbar);
+            if (firstBtn) toolbar.appendChild(createZenMarkBtn(firstBtn));
+        });
     }
 
     // DOM 变化监听防抖
