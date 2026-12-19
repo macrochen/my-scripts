@@ -17,9 +17,8 @@
 (function() {
     'use strict';
 
-    console.log('[AI MD Downloader] 脚本已加载...');
-
     let pendingDownloadCount = 0;
+    let deepseekRetryTimer = null;
 
     function armDownloadFlag() {
         pendingDownloadCount += 1;
@@ -36,17 +35,11 @@
         return false;
     }
 
-    const patchedClips = new WeakSet();
-
     function patchClipboard() {
         const clip = navigator.clipboard;
         if (!clip) return;
-        // 同一个 clipboard 对象只包一次：其他脚本（如 ZenMark）后挂的包装层会把我们包在里面，
-        // 反复重包会形成嵌套链，没必要且容易互相干扰。
-        if (patchedClips.has(clip)) return;
-        patchedClips.add(clip);
 
-        if (typeof clip.writeText === 'function' && !clip.writeText._aiPatched) {
+        if (typeof clip.writeText === 'function' && !clip.writeText._aiMdPatched) {
             const originalWriteText = clip.writeText.bind(clip);
             const wrappedWriteText = function(text) {
                 if (consumeDownloadFlag()) {
@@ -55,11 +48,11 @@
                 }
                 return originalWriteText(text);
             };
-            wrappedWriteText._aiPatched = true;
+            wrappedWriteText._aiMdPatched = true;
             try { clip.writeText = wrappedWriteText; } catch (_) {}
         }
 
-        if (typeof clip.write === 'function' && !clip.write._aiPatched) {
+        if (typeof clip.write === 'function' && !clip.write._aiMdPatched) {
             const originalWrite = clip.write.bind(clip);
             const wrappedWrite = function(data) {
                 if (consumeDownloadFlag() && Array.isArray(data) && data.length > 0) {
@@ -72,15 +65,14 @@
                 }
                 return originalWrite(data);
             };
-            wrappedWrite._aiPatched = true;
+            wrappedWrite._aiMdPatched = true;
             try { clip.write = wrappedWrite; } catch (_) {}
         }
     }
 
     patchClipboard();
 
-    // 兜底拦截 execCommand('copy')
-    if (typeof document.execCommand === 'function' && !document.execCommand._aiPatched) {
+    if (typeof document.execCommand === 'function' && !document.execCommand._aiMdPatched) {
         const originalExecCommand = document.execCommand.bind(document);
         const wrappedExecCommand = function(command, showUI, value) {
             if (command === 'copy' && pendingDownloadCount > 0) {
@@ -94,7 +86,7 @@
             }
             return originalExecCommand(command, showUI, value);
         };
-        wrappedExecCommand._aiPatched = true;
+        wrappedExecCommand._aiMdPatched = true;
         try { document.execCommand = wrappedExecCommand; } catch (_) {}
     }
 
@@ -186,82 +178,22 @@
         return rect.top < 80 && rect.height < 90;
     }
 
-    // ================= DeepSeek 操作栏识别 ================= //
-    // 不再依赖“父容器直接子按钮数 >= 3”的假设（DeepSeek 图标常被 tooltip 包装层或分组容器包住）。
-    // 改为以复制按钮为锚点：只要它周围 4 层内存在其他操作按钮，就把 MD 按钮插到它紧邻的后一个兄弟位置。
-
-    const DS_EXCLUDE_ANCESTOR = 'header, nav, [role="banner"], aside, pre, code, [class*="code-block" i], [class*="codeblock" i]';
-
-    function isDSExcluded(el) {
-        if (!el) return true;
-        if (el.closest(DS_EXCLUDE_ANCESTOR)) return true;
-        const rect = el.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return true; // 隐藏元素
-        if (rect.top < 80 && rect.height < 90) return true;     // 顶栏
-        if (rect.width > 0 && rect.right < 260) return true;    // 左侧边栏
-        return false;
-    }
-
-    function isDeepSeekCopyLabel(el) {
-        const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.trim().toLowerCase();
-        if (!label) return false;
-        if (label.includes('代码') || label.includes('code block') || label.includes('codeblock')) return false;
-        return label.includes('copy') || label.includes('复制');
-    }
-
-    function isDSOwnButton(b) {
-        return !!(b.closest && b.closest('.ai-md-download-btn, .ai-zenmark-btn'));
-    }
-
-    function findDSActionBar(startEl, minControls) {
-        let el = startEl && startEl.parentElement;
-        for (let depth = 0; el && depth < 4; el = el.parentElement, depth++) {
-            if (el === document.body || el === document.documentElement) break;
-            const count = Array.from(el.querySelectorAll('button, [role="button"], a')).filter(b => !isDSOwnButton(b)).length;
-            if (count >= minControls) return el;
-        }
-        return null;
-    }
-
     function findDeepSeekCopyButtons() {
-        const buttons = [];
-        const seen = [];
+        const candidates = Array.from(document.querySelectorAll('button, [role="button"]'));
+        return candidates.filter(btn => {
+            if (isInsideTopBar(btn)) return false;
+            if (btn.closest('.ai-md-download-btn, .ai-zenmark-btn')) return false;
 
-        // 1) 优先按复制按钮的 aria-label / title 找锚点
-        Array.from(document.querySelectorAll('button, [role="button"], a')).forEach(btn => {
-            if (isDSOwnButton(btn)) return;
-            if (isDSExcluded(btn)) return;
-            if (!isDeepSeekCopyLabel(btn)) return;
-            if (!findDSActionBar(btn, 3)) return;
-            if (seen.indexOf(btn) !== -1) return;
-            seen.push(btn);
-            buttons.push(btn);
-        });
+            const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`.toLowerCase();
+            if (label.includes('copy') || label.includes('复制')) return true;
 
-        // 2) 兜底：没有 aria-label 的复制按钮，取操作栏第一个图标按钮（需 ≥4 个按钮，避开普通分组）
-        if (!buttons.length) {
-            Array.from(document.querySelectorAll('svg')).forEach(svg => {
-                const btn = svg.closest('button, [role="button"], a');
-                if (!btn || isDSOwnButton(btn)) return;
-                if (isDSExcluded(btn)) return;
-                const bar = findDSActionBar(btn, 4);
-                if (!bar || seen.indexOf(bar) !== -1) return;
-                const first = Array.from(bar.querySelectorAll('button, [role="button"], a'))
-                    .filter(b => !isDSOwnButton(b) && !isDSExcluded(b) && b.querySelector('svg'))[0];
-                if (!first) return;
-                seen.push(bar);
-                buttons.push(first);
-            });
-        }
+            const bar = btn.parentElement;
+            if (!bar || isInsideTopBar(bar)) return false;
 
-        return buttons;
-    }
-
-    function injectDeepSeekButtons() {
-        findDeepSeekCopyButtons().forEach(copyBtn => {
-            const next = copyBtn.nextElementSibling;
-            if (next && next.classList && next.classList.contains('ai-md-download-btn')) return;
-            copyBtn.insertAdjacentElement('afterend', createDownloadBtn(copyBtn));
+            const barButtons = Array.from(bar.querySelectorAll('button, [role="button"]')).filter(
+                b => !b.classList.contains('ai-md-download-btn') && !b.classList.contains('ai-zenmark-btn')
+            );
+            return barButtons.length >= 3 && btn === barButtons[0];
         });
     }
 
@@ -292,8 +224,29 @@
                 }
             });
         } else if (hostname.includes('deepseek.com')) {
-            injectDeepSeekButtons();
+            const copyButtons = findDeepSeekCopyButtons();
+            copyButtons.forEach(copyBtn => {
+                const bar = copyBtn.parentElement;
+                if (!bar || isInsideTopBar(bar)) return;
+                if (bar.querySelector('.ai-md-download-btn')) return;
+                const btn = createDownloadBtn(copyBtn);
+                copyBtn.insertAdjacentElement('afterend', btn);
+            });
         }
+    }
+
+    function scheduleDeepSeekSync() {
+        clearTimeout(deepseekRetryTimer);
+        let attempts = 0;
+        const tick = () => {
+            attempts += 1;
+            patchClipboard();
+            injectDownloadButtons();
+            if (attempts < 6) {
+                deepseekRetryTimer = setTimeout(tick, 700);
+            }
+        };
+        deepseekRetryTimer = setTimeout(tick, 250);
     }
 
     let timer;
@@ -308,7 +261,15 @@
     function start() {
         if (!document.documentElement) return;
         observer.observe(document.documentElement, { childList: true, subtree: true });
-        injectDownloadButtons();
+        scheduleDeepSeekSync();
+
+        window.addEventListener('popstate', scheduleDeepSeekSync);
+        const origPushState = history.pushState;
+        history.pushState = function() {
+            const res = origPushState.apply(this, arguments);
+            scheduleDeepSeekSync();
+            return res;
+        };
     }
 
     if (document.readyState === 'loading') {
