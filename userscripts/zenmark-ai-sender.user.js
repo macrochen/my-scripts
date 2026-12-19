@@ -1,13 +1,14 @@
 // ==UserScript==
-// @name         AI 回答发送到 ZenMark (DeepSeek & Kimi & Gemini & 元宝 & Google AI Mode)
+// @name         AI 回答发送到 ZenMark (DeepSeek & Kimi & Gemini & 元宝 & AI Studio & Google AI Mode)
 // @namespace    https://github.com/macrochen/ZenMark
-// @version      1.5.13
-// @description  复用 DeepSeek、Kimi、Gemini、腾讯元宝、Google AI Mode 原生复制能力（AI Mode 无复制按钮时自动转 Markdown），一键发送至 ZenMark 阅读
+// @version      1.5.14
+// @description  复用 DeepSeek、Kimi、Gemini、腾讯元宝、Google AI Studio、Google AI Mode 原生复制能力（AI Mode 无复制按钮时自动转 Markdown），一键发送至 ZenMark 阅读
 // @author       macrochen
 // @match        *://chat.deepseek.com/*
 // @match        *://*.kimi.com/*
 // @match        *://*.kimi.moonshot.cn/*
 // @match        *://gemini.google.com/*
+// @match        *://aistudio.google.com/*
 // @match        *://yuanbao.tencent.com/*
 // @match        *://www.google.com/search*
 // @match        *://www.google.com.hk/search*
@@ -26,7 +27,7 @@
     'use strict';
 
     // 脚本版本（与头部 @version 保持一致，诊断时用于确认实际运行的是哪一版）
-    const ZENMARK_SCRIPT_VERSION = '1.5.13';
+    const ZENMARK_SCRIPT_VERSION = '1.5.14';
 
     // 线上部署服务地址
     const ZENMARK_API_URL = 'https://zenmark-bxx.pages.dev/api/read';
@@ -44,6 +45,7 @@
         at: new Date().toISOString()
     }]);
     let interceptTimer = null;
+    let tempTextareaObserver = null;
     let deepseekRetryTimer = null;
 
     // ================= 耗时统计（定位“慢在哪一段”） ================= //
@@ -128,6 +130,14 @@
             const q = new URLSearchParams(window.location.search).get('q');
             if (q && q.trim()) return q.trim();
             title = title.replace(/\s*-\s*Google\s*(?:搜索|Search)\s*$/i, '').trim();
+        }
+
+        if (hostname.includes('aistudio.google.com')) {
+            // AI Studio 标题常为 “Google AI Studio” 或 “会话标题 - Google AI Studio”
+            title = title
+                .replace(/\s*[-–—|]\s*Google\s*AI\s*Studio\s*$/i, '')
+                .replace(/^Google\s*AI\s*Studio$/i, '')
+                .trim();
         }
 
         if (hostname.includes('yuanbao.tencent.com')) {
@@ -258,6 +268,36 @@
         window._ai_zenmark_trigger = false;
         clearTimeout(interceptTimer);
         interceptTimer = null;
+        if (tempTextareaObserver) {
+            tempTextareaObserver.disconnect();
+            tempTextareaObserver = null;
+        }
+    }
+
+    // AI Studio 等站点会用「临时 textarea + execCommand('copy')」写剪贴板：
+    // 监听被临时插入的 textarea，作为 Clipboard API 拦截的兜底（不依赖执行世界）。
+    function startTempTextareaWatch() {
+        if (tempTextareaObserver) return;
+        tempTextareaObserver = new MutationObserver(mutations => {
+            if (!window._ai_zenmark_trigger) return;
+            for (let i = 0; i < mutations.length; i++) {
+                const added = mutations[i].addedNodes;
+                for (let j = 0; j < added.length; j++) {
+                    const node = added[j];
+                    if (!node || node.nodeType !== 1) continue;
+                    const list = node.tagName === 'TEXTAREA'
+                        ? [node]
+                        : Array.from(node.querySelectorAll ? node.querySelectorAll('textarea') : []);
+                    const ta = list.find(el => typeof el.value === 'string' && el.value.trim());
+                    if (ta) {
+                        const target = takeInterceptTarget();
+                        if (target !== undefined) sendMarkdownToZenMark(ta.value, target);
+                        return;
+                    }
+                }
+            }
+        });
+        tempTextareaObserver.observe(document.body || document.documentElement, { childList: true, subtree: true });
     }
 
     /**
@@ -266,6 +306,7 @@
     function armIntercept(btn, timeout = 6000) {
         window._ai_zenmark_trigger = true;
         currentTriggerBtn = btn;
+        startTempTextareaWatch();
         clearTimeout(interceptTimer);
         interceptTimer = setTimeout(() => {
             interceptTimer = null;
@@ -336,6 +377,49 @@
             return Promise.resolve();
         };
     }
+
+    // 兜底 1：document.execCommand('copy')（AI Studio 的 Copy markdown 走这条路径）
+    const originalExecCommand = document.execCommand;
+    if (typeof originalExecCommand === 'function') {
+        document.execCommand = function(command) {
+            if (String(command || '').toLowerCase() === 'copy' && window._ai_zenmark_trigger) {
+                const text = readCopiedTextFromSelection();
+                if (text && text.trim()) {
+                    const target = takeInterceptTarget();
+                    if (target !== undefined) {
+                        sendMarkdownToZenMark(text, target);
+                        return true;
+                    }
+                }
+            }
+            return originalExecCommand.apply(this, arguments);
+        };
+    }
+
+    // 兜底 2：capture 阶段的 copy 事件，从当前焦点 textarea 或选区读取文本
+    function readCopiedTextFromSelection() {
+        let text = '';
+        const active = document.activeElement;
+        if (active && typeof active.value === 'string' && /^(textarea|input)$/i.test(active.tagName)) {
+            const start = active.selectionStart;
+            const end = active.selectionEnd;
+            text = (typeof start === 'number' && typeof end === 'number' && end > start)
+                ? active.value.slice(start, end)
+                : active.value;
+        }
+        if (!text) {
+            try { text = window.getSelection().toString(); } catch (e) { text = ''; }
+        }
+        return text;
+    }
+
+    document.addEventListener('copy', function() {
+        if (!window._ai_zenmark_trigger) return;
+        const text = readCopiedTextFromSelection();
+        if (!text || !text.trim()) return;
+        const target = takeInterceptTarget();
+        if (target !== undefined) sendMarkdownToZenMark(text, target);
+    }, true);
 
     // ================= 构造 ZenMark 按钮 ================= //
 
@@ -1834,6 +1918,10 @@
         else if (hostname.includes('deepseek.com')) {
             injectDeepSeekButtons();
         }
+        // 6. Google AI Studio
+        else if (hostname.includes('aistudio.google.com')) {
+            injectAIStudioButtons();
+        }
     }
 
     // ================= DeepSeek 专属注入 ================= //
@@ -1899,6 +1987,115 @@
             }
         };
         deepseekRetryTimer = setTimeout(tick, 250);
+    }
+
+    // ================= Google AI Studio 专属注入 ================= //
+
+    function isAIStudioUserTurn(turn) {
+        const nativeType = (turn.getAttribute('data-turn-type') || '').toLowerCase();
+        if (nativeType) return nativeType === 'user';
+        const container = turn.querySelector('.virtual-scroll-container, .chat-turn-container');
+        const role = container
+            ? (container.getAttribute('data-turn-role') || container.getAttribute('data-turn-type') || '')
+            : '';
+        if (role && role.toLowerCase() === 'user') return true;
+        return !!turn.querySelector('.chat-turn-container.user');
+    }
+
+    function findAIStudioCopyButton(container) {
+        const btns = Array.from(container.querySelectorAll('button, [role="button"]'));
+        return btns.find(btn => {
+            if (btn.closest('.ai-zenmark-btn, .ai-md-download-btn')) return false;
+            const label = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''} ${(btn.textContent || '').trim()}`.trim();
+            if (!label) return false;
+            if (/code|代码/i.test(label)) return false;
+            return /copy|复制/i.test(label);
+        }) || null;
+    }
+
+    function findAIStudioCopyMarkdownItem() {
+        const re = /(?:copy\s+markdown|copy\s+response|复制.*markdown|复制回答|复制为\s*markdown)/i;
+        const selectors = [
+            '.cdk-overlay-container .mat-mdc-menu-item',
+            '.mat-mdc-menu-item',
+            'button[mat-menu-item]',
+            '[role="menuitem"]'
+        ];
+        const seen = [];
+        for (let s = 0; s < selectors.length; s++) {
+            const nodes = document.querySelectorAll(selectors[s]);
+            for (let i = 0; i < nodes.length; i++) {
+                const el = nodes[i];
+                if (seen.indexOf(el) !== -1) continue;
+                seen.push(el);
+                if (re.test(normalizeText(el)) && isVisible(el)) return el;
+            }
+        }
+        const markdownSpan = document.querySelector('span.copy-markdown-button');
+        if (markdownSpan && isVisible(markdownSpan)) {
+            return markdownSpan.closest('button, [role="menuitem"], .mat-mdc-menu-item') || markdownSpan;
+        }
+        return null;
+    }
+
+    async function copyAIStudioResponse(btn, turn, actions) {
+        const copyBtn = findAIStudioCopyButton(actions);
+        if (copyBtn) {
+            startNativeCopy(btn, copyBtn);
+            return;
+        }
+
+        // 兜底：没有直接复制按钮时，走「更多 / Open options」菜单里的 Copy markdown
+        startTiming();
+        markTiming('click');
+        setPendingStatus(btn, '⏳ 提取中');
+
+        const optionsBtn = turn.querySelector(
+            'ms-chat-turn-options button.mat-mdc-menu-trigger, button[aria-label="Open options"], button[aria-label="打开选项"], button[aria-label*="options" i], button[aria-label*="更多选项"]'
+        );
+        if (!optionsBtn) {
+            finishStatus(btn, '❌ 找不到复制按钮');
+            setTimeout(() => setBtnStatus(btn, '📖 ZenMark'), 2500);
+            return;
+        }
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+            optionsBtn.click();
+            const item = await waitFor(findAIStudioCopyMarkdownItem, 700, 25);
+            if (item) {
+                markTiming('menuFound');
+                armIntercept(btn);
+                markTiming('menuClick');
+                item.click();
+                return;
+            }
+            optionsBtn.click();
+            await sleep(150);
+        }
+
+        logTiming({ error: '未找到复制菜单' });
+        finishStatus(btn, '❌ 未找到复制菜单');
+        setTimeout(() => setBtnStatus(btn, '📖 ZenMark'), 2500);
+    }
+
+    function injectAIStudioButtons() {
+        document.querySelectorAll('ms-chat-turn').forEach(turn => {
+            if (isAIStudioUserTurn(turn)) return;
+            const actions = turn.querySelector('.actions-container .actions') || turn.querySelector('.actions-container');
+            if (!actions) return;
+            if (actions.querySelector('.ai-zenmark-btn')) return;
+
+            const copyBtn = findAIStudioCopyButton(actions);
+            const btn = createZenMarkBtn(function (b) {
+                copyAIStudioResponse(b, turn, actions);
+            });
+            btn.style.marginLeft = '8px';
+            if (copyBtn) {
+                copyBtn.insertAdjacentElement('afterend', btn);
+            } else {
+                actions.appendChild(btn);
+            }
+        });
     }
 
     // DOM 变化监听防抖
